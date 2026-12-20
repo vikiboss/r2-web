@@ -31,6 +31,19 @@ class FileOperations {
     this.#explorer = explorer
   }
 
+  /**
+   * @param {unknown} err
+   * @param {{ update: (message: string, type: 'info' | 'success' | 'error') => void }} [notice]
+   */
+  #notifyError(err, notice) {
+    const error = /** @type {any} */ (err)
+    const errorKey = getErrorMessage(error)
+    const message =
+      errorKey === 'networkError' ? t('networkError', { msg: error.message }) : t(/** @type {any} */ (errorKey))
+    if (notice) notice.update(message, 'error')
+    else this.#ui.toast(message, 'error')
+  }
+
   /** @param {string} key @param {boolean} isFolder */
   async rename(key, isFolder) {
     const oldName = extractFileName(key)
@@ -43,9 +56,8 @@ class FileOperations {
     })
     if (!newName || newName === oldName) return
 
+    const pending = this.#ui.toast(t('renaming', { name: oldName, destName: newName }), 'info', { duration: 0 })
     try {
-      this.#ui.toast(t('renaming', { name: oldName, destName: newName }), 'info')
-
       const prefix = key.substring(0, key.lastIndexOf(oldName))
       if (isFolder) {
         const dest = prefix + newName + '/'
@@ -62,16 +74,11 @@ class FileOperations {
         await this.#r2.copyObject(key, dest)
         await this.#r2.deleteObject(key)
       }
-      this.#ui.toast(t('renameSuccess', { name: newName }), 'success')
+      pending.update(t('renameSuccess', { name: newName }), 'success')
       if (isFolder) this.#explorer.invalidateCache(key)
       await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err, pending)
     }
   }
 
@@ -91,9 +98,8 @@ class FileOperations {
     })
     if (!dest) return
 
+    const pending = this.#ui.toast(t('copying', { name, destName: dest }), 'info', { duration: 0 })
     try {
-      this.#ui.toast(t('copying', { name, destName: dest }), 'info')
-
       if (isFolder) {
         await this.#recursiveOperation(
           key,
@@ -107,18 +113,13 @@ class FileOperations {
       } else {
         await this.#r2.copyObject(key, dest)
       }
-      this.#ui.toast(t('copySuccess', { name: dest }), 'success')
+      pending.update(t('copySuccess', { name: dest }), 'success')
       const destPrefix = dest.substring(0, dest.lastIndexOf('/') + 1)
       if (isFolder) this.#explorer.invalidateCache()
       else this.#explorer.invalidateCache(destPrefix)
       if (destPrefix.startsWith(this.#explorer.currentPrefix)) await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err, pending)
     }
   }
 
@@ -141,9 +142,8 @@ class FileOperations {
 
     if (dest === key) return
 
+    const pending = this.#ui.toast(t('moving', { name, destName: dest }), 'info', { duration: 0 })
     try {
-      this.#ui.toast(t('moving', { name, destName: dest }), 'info')
-
       if (isFolder) {
         await this.#recursiveOperation(
           key,
@@ -157,17 +157,12 @@ class FileOperations {
         await this.#r2.copyObject(key, dest)
         await this.#r2.deleteObject(key)
       }
-      this.#ui.toast(t('moveSuccess', { name: dest }), 'success')
+      pending.update(t('moveSuccess', { name: dest }), 'success')
       if (isFolder) this.#explorer.invalidateCache()
       else this.#explorer.invalidateCache(dest.substring(0, dest.lastIndexOf('/') + 1))
       await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err, pending)
     }
   }
 
@@ -179,9 +174,8 @@ class FileOperations {
     const ok = await this.#ui.confirm(t('deleteConfirmTitle'), msg)
     if (!ok) return
 
+    const pending = this.#ui.toast(t('deleting', { name }), 'info', { duration: 0 })
     try {
-      this.#ui.toast(t('deleting', { name }), 'info')
-
       if (isFolder) {
         await this.#recursiveOperation(
           key,
@@ -196,16 +190,11 @@ class FileOperations {
       } else {
         await this.#r2.deleteObject(key)
       }
-      this.#ui.toast(t('deleteSuccess', { name }), 'success')
+      pending.update(t('deleteSuccess', { name }), 'success')
       if (isFolder) this.#explorer.invalidateCache(key)
       await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err, pending)
     }
   }
 
@@ -219,7 +208,7 @@ class FileOperations {
     const ok = await this.#ui.confirm(t('batchDeleteTitle'), t('batchDeleteConfirmMsg', { count }))
     if (!ok) return false
 
-    this.#ui.toast(t('batchDeleting', { count }), 'info')
+    const pending = this.#ui.toast(t('batchDeleting', { count }), 'info', { duration: 0 })
     let success = 0
     let fail = 0
 
@@ -239,7 +228,7 @@ class FileOperations {
       }
     }
 
-    this.#ui.toast(
+    pending.update(
       fail === 0 ? t('batchDeleteSuccess', { count: success }) : t('batchDeletePartial', { success, fail }),
       fail === 0 ? 'success' : 'error',
     )
@@ -269,7 +258,7 @@ class FileOperations {
     if (destFolder === null) return false
 
     const folder = FileOperations.#toFolderPrefix(destFolder)
-    this.#ui.toast(t('batchMoving', { count }), 'info')
+    const pending = this.#ui.toast(t('batchMoving', { count }), 'info', { duration: 0 })
     let success = 0
     let fail = 0
 
@@ -297,7 +286,7 @@ class FileOperations {
       }
     }
 
-    this.#ui.toast(
+    pending.update(
       fail === 0
         ? t('batchMoveSuccess', { count: success, dest: folder || '/' })
         : t('batchMovePartial', { success, fail }),
@@ -329,7 +318,7 @@ class FileOperations {
     if (destFolder === null) return false
 
     const folder = FileOperations.#toFolderPrefix(destFolder)
-    this.#ui.toast(t('batchCopying', { count }), 'info')
+    const pending = this.#ui.toast(t('batchCopying', { count }), 'info', { duration: 0 })
     let success = 0
     let fail = 0
 
@@ -356,7 +345,7 @@ class FileOperations {
       }
     }
 
-    this.#ui.toast(
+    pending.update(
       fail === 0
         ? t('batchCopySuccess', { count: success, dest: folder || '/' })
         : t('batchCopyPartial', { success, fail }),
@@ -384,17 +373,12 @@ class FileOperations {
     })
     if (newType === null || newType.trim() === currentType.trim()) return
 
+    const pending = this.#ui.toast(t('editingContentType', { name }), 'info', { duration: 0 })
     try {
-      this.#ui.toast(t('editingContentType', { name }), 'info')
       await this.#r2.updateContentType(key, newType.trim())
-      this.#ui.toast(t('editContentTypeSuccess', { name, type: newType.trim() }), 'success')
+      pending.update(t('editContentTypeSuccess', { name, type: newType.trim() }), 'success')
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err, pending)
     }
   }
 

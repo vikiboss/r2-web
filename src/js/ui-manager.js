@@ -65,8 +65,13 @@ class UIManager {
     }
   }
 
-  /** @param {string} message @param {'info' | 'success' | 'error'} [type] */
-  toast(message, type = 'info') {
+  /**
+   * @param {string} message
+   * @param {'info' | 'success' | 'error'} [type]
+   * @param {{ duration?: number }} [options] - duration in ms; 0 keeps the toast until it is dismissed or updated
+   * @returns {{ dismiss: () => void, update: (message: string, type?: 'info' | 'success' | 'error') => void }}
+   */
+  toast(message, type = 'info', options = {}) {
     const icons = {
       success:
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
@@ -102,16 +107,57 @@ class UIManager {
     el.appendChild(msgSpan)
 
     container.appendChild(el)
-    const duration = message.length > 80 ? TOAST_DURATION * 2 : TOAST_DURATION
-    setTimeout(() => {
+    const autoDuration = (/** @type {string} */ text) => (text.length > 80 ? TOAST_DURATION * 2 : TOAST_DURATION)
+    let currentType = type
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let removalTimer
+    let dismissed = false
+    let removalToken = 0
+
+    const removeEl = (/** @type {number} */ token) => {
+      if (token !== removalToken || !dismissed) return
+      removalToken++
+      el.remove()
+      if (container.classList.contains('toast-container-dialog') && !container.children.length) {
+        container.remove()
+      }
+    }
+    const scheduleDismiss = (/** @type {number} */ duration) => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = duration > 0 ? setTimeout(dismiss, duration) : undefined
+    }
+
+    const dismiss = () => {
+      if (dismissed) return
+      dismissed = true
+      if (timer !== undefined) clearTimeout(timer)
+      if (removalTimer !== undefined) clearTimeout(removalTimer)
+      const token = ++removalToken
       el.classList.add('removing')
-      el.addEventListener('animationend', () => {
-        el.remove()
-        if (container.classList.contains('toast-container-dialog') && !container.children.length) {
-          container.remove()
-        }
-      })
-    }, duration)
+      el.addEventListener('animationend', () => removeEl(token), { once: true })
+      // Fallback in case animations are disabled or animationend never fires.
+      removalTimer = setTimeout(() => removeEl(token), 500)
+    }
+    const update = (
+      /** @type {string} */ nextMessage,
+      /** @type {'info' | 'success' | 'error'} */ nextType = currentType,
+    ) => {
+      if (removalTimer !== undefined) clearTimeout(removalTimer)
+      removalTimer = undefined
+      removalToken++
+      dismissed = false
+      el.classList.remove('removing', 'info', 'success', 'error')
+      el.classList.add(nextType)
+      currentType = nextType
+      iconSpan.innerHTML = icons[nextType]
+      msgSpan.textContent = nextMessage
+      scheduleDismiss(autoDuration(nextMessage))
+    }
+
+    scheduleDismiss(options.duration ?? autoDuration(message))
+    return { dismiss, update }
   }
 
   showSkeleton() {

@@ -190,6 +190,7 @@ class UploadManager {
   /** @type {ConfigManager} */
   #config
   #dragCounter = 0
+  #uploadIdSeq = 0
   /** @type {Map<string, { paused: boolean; canceled: boolean; percent: number; loaded: number; total: number; speed: number; waiters: Array<() => void>; activeXhrs: Set<XMLHttpRequest> }>} */
   #uploadControls = new Map()
 
@@ -369,10 +370,75 @@ class UploadManager {
     let pathStrategyChosen = false
     const useOverrideKey = Boolean(overrideKey && files.length === 1)
 
+    /** @type {Array<{ id: string; key: string; file: File; contentType: string; updateStatus: (msg: string) => void }>} */
     const uploads = []
     /** @type {null | 'overwrite-all' | 'skip-all'} */
     let conflictDecision = null
     let skippedCount = 0
+
+    // Uploads start as soon as their own file is prepared (filename/hash, conflict
+    // check) instead of waiting for every file in the batch to finish preparing.
+    // The semaphore still caps the number of concurrent compress + upload tasks.
+    const concurrency = Math.max(1, cfg.uploadConcurrency || 3)
+    let activeUploads = 0
+    /** @type {Array<() => void>} */
+    const pendingSlots = []
+    /** @type {Promise<void>[]} */
+    const tasks = []
+    let completed = 0
+
+    const acquireUploadSlot = () =>
+      new Promise((resolve) => {
+        if (activeUploads < concurrency) {
+          activeUploads++
+          resolve(undefined)
+          return
+        }
+        pendingSlots.push(() => resolve(undefined))
+      })
+    const releaseUploadSlot = () => {
+      const next = pendingSlots.shift()
+      if (next) next()
+      else activeUploads--
+    }
+    const updateProgressTitle = () => {
+      title.textContent = `${t('uploadProgress')} ${completed}/${uploads.length}`
+    }
+    /** @param {{ id: string; key: string; file: File; contentType: string; updateStatus: (msg: string) => void }} u */
+    const startUpload = (u) => {
+      tasks.push(
+        (async () => {
+          await acquireUploadSlot()
+          let compressionStatus = ''
+          try {
+            this.#throwIfCanceled(u.id)
+            const compressed = await compressFile(u.file, cfg, (msg) => {
+              compressionStatus = msg
+              if (!this.#uploadControls.get(u.id)?.canceled) u.updateStatus(msg)
+            })
+            this.#throwIfCanceled(u.id)
+            u.updateStatus(t('uploading'))
+            await this.#uploadSingleFile(u.id, u.key, compressed, u.contentType)
+            u.updateStatus(compressionStatus || filesize(compressed.size))
+          } catch (error) {
+            if (error instanceof Error && error.message === UPLOAD_CANCELED) {
+              u.updateStatus(t('uploadCanceled'))
+            } else if (error instanceof Error && error.message === MULTIPART_CLEANUP_FAILED) {
+              u.updateStatus(t('multipartCleanupFailed'))
+            } else {
+              const reason = error instanceof Error && error.message ? error.message : ''
+              u.updateStatus(reason ? `${t('uploadFailed')} (${reason})` : t('uploadFailed'))
+            }
+            throw error
+          } finally {
+            this.#cleanupUploadControl(u.id)
+            completed++
+            updateProgressTitle()
+            releaseUploadSlot()
+          }
+        })(),
+      )
+    }
 
     for (let i = 0; i < files.length; i++) {
       let file = files[i]
@@ -397,6 +463,11 @@ class UploadManager {
         const choice = await this.#ui.chooseFilenameTemplatePath(currentPrefix, processedName, filenameTpl)
         if (!choice) {
           panel.hidden = true
+          // Stop uploads that already started for earlier files in this batch.
+          for (const upload of uploads) this.#cancelUpload(upload.id)
+          const settled = await Promise.allSettled(tasks)
+          // Earlier files may already have finished uploading before the cancel.
+          if (settled.some((result) => result.status === 'fulfilled')) await this.#explorer.refresh()
           return
         }
         pathStrategy = choice
@@ -439,7 +510,7 @@ class UploadManager {
 
       const contentType = file.type || getMimeType(file.name)
 
-      const id = `upload-${i}-${Date.now()}`
+      const id = `upload-${++this.#uploadIdSeq}`
       const displayName = key.length > 40 ? '...' + key.slice(-37) : key
 
       const item = document.createElement('div')
@@ -474,7 +545,10 @@ class UploadManager {
       }
       updateStatus(t('uploadWaiting'))
 
-      uploads.push({ id, key, file, contentType, updateStatus })
+      const upload = { id, key, file, contentType, updateStatus }
+      uploads.push(upload)
+      startUpload(upload)
+      updateProgressTitle()
     }
 
     // All files were skipped
@@ -487,40 +561,9 @@ class UploadManager {
     }
 
     panel.hidden = false
-    title.textContent = `${t('uploadProgress')} 0/${uploads.length}`
+    updateProgressTitle()
 
-    let completed = 0
-    const results = await runWithConcurrency(
-      uploads.map((u) => async () => {
-        let compressionStatus = ''
-        try {
-          this.#throwIfCanceled(u.id)
-          const compressed = await compressFile(u.file, cfg, (msg) => {
-            compressionStatus = msg
-            if (!this.#uploadControls.get(u.id)?.canceled) u.updateStatus(msg)
-          })
-          this.#throwIfCanceled(u.id)
-          u.updateStatus(t('uploading'))
-          const result = await this.#uploadSingleFile(u.id, u.key, compressed, u.contentType)
-          u.updateStatus(compressionStatus || filesize(compressed.size))
-          return result
-        } catch (error) {
-          if (error instanceof Error && error.message === UPLOAD_CANCELED) {
-            u.updateStatus(t('uploadCanceled'))
-          } else if (error instanceof Error && error.message === MULTIPART_CLEANUP_FAILED) {
-            u.updateStatus(t('multipartCleanupFailed'))
-          } else {
-            u.updateStatus('')
-          }
-          throw error
-        } finally {
-          this.#cleanupUploadControl(u.id)
-          completed++
-          title.textContent = `${t('uploadProgress')} ${completed}/${uploads.length}`
-        }
-      }),
-      cfg.uploadConcurrency ?? 3,
-    )
+    const results = await Promise.allSettled(tasks)
 
     const success = results.filter((r) => r.status === 'fulfilled').length
     const canceled = results.filter(
