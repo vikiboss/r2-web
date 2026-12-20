@@ -1,5 +1,5 @@
-export const VERSION = '1.14.3'
-export const UPDATED_AT = '2026-12-20T07:38:35.527Z'
+export const VERSION = '1.15.0'
+export const UPDATED_AT = '2026-12-20T08:09:23.116Z'
 export const STORAGE_KEY = 'r2-manager-config'
 export const THEME_KEY = 'r2-manager-theme'
 export const LANG_KEY = 'r2-manager-lang'

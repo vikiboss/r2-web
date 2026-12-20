@@ -1,7 +1,7 @@
 {
   "name": "r2-web",
   "private": true,
-  "version": "1.14.3",
+  "version": "1.15.0",
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "author": "Viki <hi@viki.moe> (https://github.com/vikiboss)",
