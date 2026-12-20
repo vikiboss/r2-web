@@ -20,7 +20,7 @@ import {
   applyFilenameTemplate,
   computeFileHash,
   extractFileName,
-  getMimeType,
+  getUploadContentType,
   getErrorText,
   runWithConcurrency,
 } from './utils.js'
@@ -193,7 +193,6 @@ class UploadManager {
   #explorer
   /** @type {ConfigManager} */
   #config
-  #dragCounter = 0
   #uploadIdSeq = 0
   /** @type {Map<string, { paused: boolean; canceled: boolean; percent: number; loaded: number; total: number; speed: number; waiters: Array<() => void>; activeXhrs: Set<XMLHttpRequest> }>} */
   #uploadControls = new Map()
@@ -213,70 +212,122 @@ class UploadManager {
     const app = $('#app')
     const dropzone = $('#dropzone')
 
-    const showDropzone = () => {
-      this.#dragCounter++
-      dropzone.hidden = false
+    /** @param {DragEvent} e */
+    const hasFileDrag = (e) => {
+      const dt = e.dataTransfer
+      if (!dt) return false
+      if (Array.from(dt.types ?? []).includes('Files')) return true
+      return Array.from(dt.items ?? []).some((item) => item.kind === 'file')
     }
 
-    const hideDropzone = () => {
-      this.#dragCounter--
-      if (this.#dragCounter <= 0) {
-        this.#dragCounter = 0
-        dropzone.hidden = true
+    /** @type {HTMLElement | null} */
+    let dropTargetCard = null
+    /** @param {DragEvent} e @returns {HTMLElement | null} */
+    const getDropTargetFolder = (e) => {
+      const target = e.target
+      if (!(target instanceof Element)) return null
+      const card = target.closest('.file-card[data-is-folder="true"]')
+      return card instanceof HTMLElement ? card : null
+    }
+    /** @param {DragEvent} e */
+    const setDropTarget = (e) => {
+      const card = getDropTargetFolder(e)
+      if (card === dropTargetCard) return
+      dropTargetCard?.classList.remove('drop-target')
+      dropTargetCard = card
+      dropTargetCard?.classList.add('drop-target')
+    }
+
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let dragResetTimer
+    const clearDragTimer = () => {
+      if (dragResetTimer !== undefined) {
+        clearTimeout(dragResetTimer)
+        dragResetTimer = undefined
       }
     }
-
-    const handleDrop = (/** @type {DragEvent} */ e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      this.#dragCounter = 0
+    const resetDragState = () => {
+      clearDragTimer()
       dropzone.hidden = true
-      const files = [...(e.dataTransfer?.files ?? [])]
-      if (files.length > 0) {
-        this.uploadFiles(files)
-      } else {
-        this.#ui.toast(t('dropInvalidHint'), 'info')
+      dropTargetCard?.classList.remove('drop-target')
+      dropTargetCard = null
+    }
+    const scheduleDragReset = () => {
+      clearDragTimer()
+      // dragover repeats while the pointer stays inside the app. If events stop
+      // (cancelled drag, pointer left the window, OS dropped focus), hide the
+      // overlay without relying on fragile dragenter/dragleave counters.
+      dragResetTimer = setTimeout(resetDragState, 1200)
+    }
+    const showDropzone = () => {
+      dropzone.hidden = false
+      scheduleDragReset()
+    }
+
+    /** @param {DragEvent} e */
+    const handleDrop = async (e) => {
+      const hasFiles = hasFileDrag(e)
+      e.preventDefault()
+      if (!hasFiles && dropzone.hidden) return
+      e.stopPropagation()
+      const dataTransfer = e.dataTransfer
+      // Freeze the destination at drop time. Dropping on a folder card uploads
+      // into that folder; anywhere else keeps the current directory.
+      const targetPrefix = getDropTargetFolder(e)?.dataset.key ?? this.#explorer.currentPrefix
+      resetDragState()
+      if (!dataTransfer) return
+
+      try {
+        const files = await this.#collectDroppedFiles(dataTransfer)
+        if (files.length > 0) {
+          await this.uploadFiles(files, undefined, targetPrefix)
+        } else {
+          this.#ui.toast(t('dropInvalidHint'), 'info')
+        }
+      } catch (/** @type {any} */ err) {
+        this.#ui.toast(getErrorText(err), 'error')
       }
     }
 
+    // Only file drags open the upload overlay. Using pointer-events: none on the
+    // overlay keeps it from becoming a new drag target (which used to leave the
+    // drag state stuck after leaving the window). The overlay is kept alive by
+    // repeated dragover events and expires shortly after they stop.
     app.addEventListener('dragenter', (e) => {
+      if (!hasFileDrag(e)) return
       e.preventDefault()
       showDropzone()
-    })
-
-    app.addEventListener('dragleave', (e) => {
-      e.preventDefault()
-      hideDropzone()
     })
 
     app.addEventListener('dragover', (/** @type {DragEvent} */ e) => {
+      if (!hasFileDrag(e)) {
+        e.preventDefault()
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+        return
+      }
       e.preventDefault()
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-    })
-
-    app.addEventListener('drop', handleDrop)
-
-    dropzone.addEventListener('dragenter', (e) => {
-      e.preventDefault()
+      setDropTarget(e)
       showDropzone()
     })
 
-    dropzone.addEventListener('dragleave', (e) => {
-      e.preventDefault()
-      hideDropzone()
+    app.addEventListener('drop', handleDrop)
+    window.addEventListener('dragend', resetDragState)
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') resetDragState()
     })
-
-    dropzone.addEventListener('dragover', (/** @type {DragEvent} */ e) => {
-      e.preventDefault()
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-    })
-
-    dropzone.addEventListener('drop', handleDrop)
 
     document.addEventListener('paste', async (e) => {
-      const target = /** @type {HTMLElement} */ (e.target)
-      const tag = target.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) return
+      // Never start an upload from the hero page or while a modal has the
+      // user's attention (e.g. pasting into the config dialog/preview).
+      if ($('#app').hidden || document.querySelector('dialog[open]')) return
+      const target = e.target
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || target.closest('input, textarea, select, [contenteditable="true"]'))
+      ) {
+        return
+      }
 
       const items = [...(e.clipboardData?.items || [])]
       const htmlText = e.clipboardData?.getData('text/html') || ''
@@ -300,7 +351,7 @@ class UploadManager {
 
       if (files.length > 0) {
         e.preventDefault()
-        const allImages = files.every((f) => f.type.startsWith('image/'))
+        const allImages = files.every((f) => f.type.startsWith('image/') || IMAGE_RE.test(f.name))
         if (allImages) {
           this.#ui.toast(t('pasteToUpload', { count: files.length }), 'success')
           this.uploadFiles(files)
@@ -358,10 +409,80 @@ class UploadManager {
     })
   }
 
-  /** @param {File[]} files @param {string} [overrideKey] */
-  uploadFiles(files, overrideKey) {
+  /**
+   * Collect dropped files, expanding dropped folders via the FileSystemEntry
+   * API while preserving their relative paths as upload keys.
+   * @param {DataTransfer} dataTransfer
+   * @returns {Promise<File[]>}
+   */
+  async #collectDroppedFiles(dataTransfer) {
+    const items = Array.from(dataTransfer.items ?? [])
+    /** @type {Array<{ item: DataTransferItem; entry: FileSystemEntry | null }>} */
+    const entries = items
+      .filter((item) => item.kind === 'file')
+      .map((item) => ({
+        item,
+        entry: typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null,
+      }))
+
+    // Plain file drops can use the browser's already-built FileList. Only walk
+    // the entry tree when at least one directory is present.
+    if (!entries.some(({ entry }) => entry?.isDirectory)) {
+      return Array.from(dataTransfer.files ?? [])
+    }
+
+    /** @type {File[]} */
+    const files = []
+    for (const { item, entry } of entries) {
+      if (entry) {
+        await this.#collectEntryFiles(entry, '', files)
+      } else {
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      }
+    }
+    return files.length > 0 ? files : Array.from(dataTransfer.files ?? [])
+  }
+
+  /**
+   * @param {FileSystemEntry} entry
+   * @param {string} parentPath
+   * @param {File[]} files
+   */
+  async #collectEntryFiles(entry, parentPath, files) {
+    const fullPath = parentPath ? `${parentPath}/${entry.name}` : entry.name
+    if (entry.isFile) {
+      const fileEntry = /** @type {FileSystemFileEntry} */ (entry)
+      /** @type {File | null} */
+      const file = await new Promise((resolve) => {
+        fileEntry.file(
+          (value) => resolve(value),
+          () => resolve(null),
+        )
+      })
+      if (!file) return
+      files.push(new File([file], fullPath, { type: file.type, lastModified: file.lastModified }))
+    } else if (entry.isDirectory) {
+      const directoryEntry = /** @type {FileSystemDirectoryEntry} */ (entry)
+      const reader = directoryEntry.createReader()
+      while (true) {
+        /** @type {FileSystemEntry[]} */
+        const batch = await new Promise((resolve) => {
+          reader.readEntries(
+            (value) => resolve(value),
+            () => resolve([]),
+          )
+        })
+        if (batch.length === 0) break
+        for (const child of batch) await this.#collectEntryFiles(child, fullPath, files)
+      }
+    }
+  }
+
+  /** @param {File[]} files @param {string} [overrideKey] @param {string} [targetPrefix] */
+  uploadFiles(files, overrideKey, targetPrefix) {
     if (!files.length) return Promise.resolve()
-    const batch = this.#runUploadBatch(files, overrideKey)
+    const batch = this.#runUploadBatch(files, overrideKey, targetPrefix)
     this.#activeBatches.add(batch)
     batch.then(
       () => this.#activeBatches.delete(batch),
@@ -370,8 +491,8 @@ class UploadManager {
     return batch
   }
 
-  /** @param {File[]} files @param {string} [overrideKey] */
-  async #runUploadBatch(files, overrideKey) {
+  /** @param {File[]} files @param {string} [overrideKey] @param {string} [targetPrefix] */
+  async #runUploadBatch(files, overrideKey, targetPrefix) {
     const panel = $('#upload-panel')
     const body = $('#upload-panel-body')
     const title = $('#upload-panel-title')
@@ -383,7 +504,7 @@ class UploadManager {
     const cfg = this.#config.get()
     const filenameTpl = cfg.filenameTpl || ''
     const filenameTplScope = cfg.filenameTplScope || 'images'
-    const currentPrefix = this.#explorer.currentPrefix
+    const currentPrefix = targetPrefix ?? this.#explorer.currentPrefix
     /** @type {'template'|'prefix-template'|'prefix-basename'} */
     let pathStrategy = 'prefix-template'
     let pathStrategyChosen = false
@@ -539,7 +660,7 @@ class UploadManager {
           }
         }
 
-        const contentType = file.type || getMimeType(file.name)
+        const contentType = getUploadContentType(file.name, file.type)
 
         const id = `upload-${++this.#uploadIdSeq}`
         const displayName = key.length > 40 ? '...' + key.slice(-37) : key

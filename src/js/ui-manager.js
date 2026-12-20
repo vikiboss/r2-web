@@ -252,8 +252,6 @@ class UIManager {
     const copyLinkBtn = $('#ctx-copy-link', menu)
     const copyMarkdownBtn = $('#ctx-copy-markdown', menu)
     const copyHtmlBtn = $('#ctx-copy-html', menu)
-    const copyImageBtn = $('#ctx-copy-image', menu)
-    const copyImageSep = $('#ctx-sep-copy-image', menu)
     const fileSep = $('#ctx-sep-file', menu)
     const editContentTypeBtn = /** @type {HTMLElement} */ ($('#ctx-edit-content-type', menu))
     previewBtn.hidden = isFolder
@@ -265,8 +263,6 @@ class UIManager {
     const isAudio = !isFolder && AUDIO_RE.test(key)
     copyMarkdownBtn.hidden = !isImage
     copyHtmlBtn.hidden = !(isImage || isVideo || isAudio)
-    copyImageBtn.hidden = !isImage
-    copyImageSep.hidden = !isImage
     editContentTypeBtn.hidden = isFolder
     fileSep.hidden = isFolder
 
@@ -731,6 +727,9 @@ class UIManager {
           dialog.addEventListener('click', onBackdropClick)
           dialog.addEventListener('close', onClose, { once: true })
           dialog.showModal()
+          // Keep keyboard focus on the default (current folder) option so
+          // pressing Space/Enter cannot silently switch to the root-only path.
+          choicePrefixTemplate.focus()
         }),
     )
   }

@@ -1034,9 +1034,11 @@
           <button type="button" class="btn secondary sm" id="load-more-btn">加载更多</button>
         </div>
         <div class="paste-hint" id="paste-hint">
-          <kbd>Ctrl</kbd>
-          +
-          <kbd>V</kbd>
+          <span class="paste-hint-keys" aria-hidden="true">
+            <kbd id="paste-hint-modifier">Ctrl</kbd>
+            <span class="paste-hint-plus">+</span>
+            <kbd>V</kbd>
+          </span>
           <span id="paste-hint-text">粘贴文件到当前目录</span>
         </div>
       </main>
@@ -1047,24 +1049,9 @@
       <div class="dialog-panel" tabindex="-1" autofocus>
         <div class="dialog-header">
           <span class="truncate" id="preview-filename"></span>
+          <span class="preview-counter" id="preview-counter" aria-live="polite"></span>
           <div class="dialog-header-actions">
             <button type="button" class="icon-btn sm" id="preview-copy-text" data-tooltip="复制文本" hidden>
-              <svg
-                class="icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
-                <path d="M15 2H9a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V3a1 1 0 0 0-1-1z" />
-                <line x1="9" y1="12" x2="15" y2="12" />
-                <line x1="9" y1="16" x2="15" y2="16" />
-              </svg>
-            </button>
-            <button type="button" class="icon-btn sm" id="preview-copy-image" data-tooltip="复制图片" hidden>
               <svg
                 class="icon"
                 viewBox="0 0 24 24"
@@ -1126,6 +1113,46 @@
           </div>
         </div>
         <div class="dialog-body" id="preview-body"></div>
+        <div class="preview-nav" id="preview-nav" hidden>
+          <button
+            type="button"
+            class="preview-side-btn preview-prev"
+            id="preview-prev"
+            data-tooltip="上一个"
+            aria-keyshortcuts="ArrowLeft"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="preview-side-btn preview-next"
+            id="preview-next"
+            data-tooltip="下一个"
+            aria-keyshortcuts="ArrowRight"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </button>
+        </div>
         <div class="dialog-footer" id="preview-footer"></div>
       </div>
     </dialog>
@@ -1216,10 +1243,6 @@
           </button>
           <button type="button" class="context-menu-item" data-action="copyHtml" id="ctx-copy-html">
             <span>HTML</span>
-          </button>
-          <div class="context-menu-sep" id="ctx-sep-copy-image"></div>
-          <button type="button" class="context-menu-item" data-action="copyImage" id="ctx-copy-image">
-            <span>复制图片</span>
           </button>
           <div class="context-menu-sep"></div>
           <button type="button" class="context-menu-item" data-action="copyPath">
@@ -1345,10 +1368,6 @@
           <p class="text-secondary" id="filename-path-desc"></p>
           <div class="choice-list" id="filename-path-options">
             <label class="choice-item">
-              <input type="radio" name="filenamePathChoice" id="filename-path-choice-template" value="template" />
-              <span id="filename-path-option-template"></span>
-            </label>
-            <label class="choice-item">
               <input
                 type="radio"
                 name="filenamePathChoice"
@@ -1365,6 +1384,10 @@
                 value="prefix-basename"
               />
               <span id="filename-path-option-prefix-basename"></span>
+            </label>
+            <label class="choice-item">
+              <input type="radio" name="filenamePathChoice" id="filename-path-choice-template" value="template" />
+              <span id="filename-path-option-template"></span>
             </label>
           </div>
         </div>

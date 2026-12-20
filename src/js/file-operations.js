@@ -519,63 +519,6 @@ class FileOperations {
     }
   }
 
-  /**
-   * Convert any browser-decodable image blob to PNG for the clipboard.
-   * @param {Blob} blob
-   * @returns {Promise<Blob>}
-   */
-  async #toPngBlob(blob) {
-    if (blob.type === 'image/png') return blob
-    const objectUrl = URL.createObjectURL(blob)
-    try {
-      const img = new Image()
-      await new Promise((resolve, reject) => {
-        img.onload = resolve
-        img.onerror = () => reject(new Error('Failed to decode image'))
-        img.src = objectUrl
-      })
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const context = canvas.getContext('2d')
-      if (!context || !canvas.width || !canvas.height) throw new Error('Image is not ready')
-      context.drawImage(img, 0, 0)
-      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
-      canvas.width = 0
-      canvas.height = 0
-      if (!png) throw new Error('Failed to convert image')
-      return png
-    } finally {
-      URL.revokeObjectURL(objectUrl)
-    }
-  }
-
-  /** @param {string} key */
-  async copyImage(key) {
-    if (!IMAGE_RE.test(key)) {
-      this.#ui.toast(t('copyImageNotSupportedType'), 'error')
-      return
-    }
-    if (!navigator.clipboard || !window.ClipboardItem) {
-      this.#ui.toast(t('copyImageNotSupported'), 'error')
-      return
-    }
-    try {
-      const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-      const res = await fetch(url)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const blob = await res.blob()
-      if (blob.type && !blob.type.startsWith('image/')) throw new Error('Not an image')
-      // Chromium's clipboard only accepts image/png, so normalize JPEG/WebP/etc.
-      const pngBlob = await this.#toPngBlob(blob)
-      const item = new ClipboardItem({ 'image/png': pngBlob })
-      await navigator.clipboard.write([item])
-      this.#ui.toast(t('copyImageSuccess'), 'success')
-    } catch {
-      this.#ui.toast(t('copyImageFailed'), 'error')
-    }
-  }
-
   /** @param {string} key */
   async shareQr(key) {
     const url = this.#r2.getPublicUrl(key)

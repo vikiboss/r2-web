@@ -107,3 +107,36 @@ test('runWithConcurrency preserves order and respects the limit', async () => {
     [0, 1, 2, 3, 4, 5, 6, 7],
   )
 })
+
+test('last directory is persisted per bucket and validated', () => {
+  localStorage.clear()
+  utils.saveLastPrefix('acc/demo', 'photos/2024')
+  assert.equal(utils.getLastPrefix('acc/demo'), 'photos/2024/')
+  assert.equal(utils.getLastPrefix('acc/other'), '')
+
+  utils.saveLastPrefix('acc/other', 'docs/')
+  assert.equal(utils.getLastPrefix('acc/demo'), 'photos/2024/')
+  assert.equal(utils.getLastPrefix('acc/other'), 'docs/')
+
+  utils.saveLastPrefix('acc/demo', '')
+  assert.equal(utils.getLastPrefix('acc/demo'), '')
+
+  localStorage.setItem('r2-manager-last-dir', '{"a":"/leading-slash/","b":123,"c":"relative"}')
+  assert.equal(utils.getLastPrefix('a'), '')
+  assert.equal(utils.getLastPrefix('b'), '')
+  assert.equal(utils.getLastPrefix('c'), '')
+
+  localStorage.setItem('r2-manager-last-dir', 'not json')
+  assert.equal(utils.getLastPrefix('acc/demo'), '')
+  localStorage.removeItem('r2-manager-last-dir')
+})
+
+test('upload Content-Type prefers known extension mappings', () => {
+  assert.equal(utils.getUploadContentType('photo.JPG', ''), 'image/jpeg')
+  assert.equal(utils.getUploadContentType('data.json', 'application/octet-stream'), 'application/json')
+  assert.equal(utils.getUploadContentType('README', ''), 'text/plain')
+  assert.equal(utils.getUploadContentType('unknown.zzz', 'application/x-custom'), 'application/x-custom')
+  assert.equal(utils.getUploadContentType('no-extension', ''), 'application/octet-stream')
+  assert.equal(utils.getMimeType('Dockerfile'), 'text/plain')
+  assert.equal(utils.getMimeType('clip.woff2'), 'font/woff2')
+})

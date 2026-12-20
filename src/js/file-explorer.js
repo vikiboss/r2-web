@@ -39,6 +39,8 @@ class FileExplorer {
   #onSelectionChange = null
   /** @type {((error: unknown) => void) | null} */
   #onAuthError = null
+  /** @type {((prefix: string) => void) | null} */
+  #onNavigate = null
   #loadGen = 0
   #isLoading = false
   /** @type {Set<string>} Thumbnail cache keys already shown in this session. */
@@ -70,6 +72,10 @@ class FileExplorer {
     return this.#prefix
   }
 
+  get itemCount() {
+    return this.#loadedItems.length
+  }
+
   get currentSortBy() {
     return this.#sortBy
   }
@@ -86,6 +92,11 @@ class FileExplorer {
   /** @param {(error: unknown) => void} cb */
   setOnAuthError(cb) {
     this.#onAuthError = cb
+  }
+
+  /** @param {(prefix: string) => void} cb */
+  setOnNavigate(cb) {
+    this.#onNavigate = cb
   }
 
   /** @returns {SelectionItem[]} */
@@ -199,6 +210,7 @@ class FileExplorer {
     $('#empty-state').hidden = true
     this.#ui.hideErrorState()
     this.#updateBreadcrumb()
+    this.#onNavigate?.(prefix)
     await this.#loadAllPages(true)
   }
 
@@ -332,12 +344,30 @@ class FileExplorer {
     const countEl = $('#item-count')
     if (this.#loadedItems.length === 0) {
       countEl.hidden = true
+      countEl.textContent = ''
       return
     }
+    const totalSize = this.#loadedItems.reduce((total, item) => total + (item.isFolder ? 0 : (item.size ?? 0)), 0)
     countEl.hidden = false
-    countEl.textContent = this.#continuationToken
+    const countText = this.#continuationToken
       ? t('itemsPartial', { count: this.#loadedItems.length })
       : t('itemsTotal', { count: this.#loadedItems.length })
+    // Folders have no size information; don't append a meaningless "0 B".
+    countEl.textContent = totalSize > 0 ? `${countText} · ${filesize(totalSize)}` : countText
+  }
+
+  /**
+   * Files in the exact order shown in the grid, used by the preview pager.
+   * @returns {Array<{ key: string; size?: number; lastModified?: number }>}
+   */
+  getPreviewItems() {
+    return this.#sortItems(this.#loadedItems)
+      .filter((item) => !item.isFolder)
+      .map((item) => ({
+        key: item.key,
+        size: item.size ?? 0,
+        lastModified: item.lastModified ? new Date(item.lastModified).getTime() : 0,
+      }))
   }
 
   /** @param {FileItem[]} items @returns {FileItem[]} */

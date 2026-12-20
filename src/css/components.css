@@ -834,6 +834,11 @@
     }
   }
 
+  #item-count {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
   /* File Card */
   .file-card {
     display: flex;
@@ -859,6 +864,12 @@
     &:focus-within .file-card-actions {
       opacity: 1;
     }
+  }
+
+  .file-card.drop-target {
+    background: color-mix(in oklch, var(--accent) 10%, var(--bg-primary));
+    outline: 1.5px solid color-mix(in oklch, var(--accent) 60%, transparent);
+    outline-offset: -1.5px;
   }
 
   /* List view card */
@@ -1253,6 +1264,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    /* Visual overlay only: drag events stay targeted at the elements underneath. */
+    pointer-events: none;
     animation: fade-in var(--duration-fast) ease;
 
     & .dropzone-inner {
@@ -1482,6 +1495,154 @@
     }
   }
 
+  #preview-dialog > .dialog-panel {
+    position: relative;
+  }
+
+  /* Fixed three-column header: the counter stays centered and never shifts when
+     the action buttons change with the previewed file type. */
+  #preview-dialog .dialog-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+  }
+
+  #preview-dialog #preview-filename {
+    grid-column: 1;
+    min-width: 0;
+  }
+
+  #preview-dialog .dialog-header-actions {
+    grid-column: 3;
+    justify-self: end;
+  }
+
+  /* Side navigation: large circular ghost buttons vertically centered over the
+     preview content, leaving the header/footer free for metadata and actions. */
+  .preview-nav {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--duration-normal) var(--ease-out);
+  }
+
+  /* Only reveal the side arrows while the preview content (image area) is
+     hovered, or while one of the arrows is keyboard-focused. */
+  #preview-body:hover ~ .preview-nav,
+  .preview-nav:hover,
+  .preview-nav:focus-within {
+    opacity: 1;
+  }
+
+  #preview-body:hover ~ .preview-nav .preview-side-btn,
+  .preview-nav:hover .preview-side-btn,
+  .preview-nav:focus-within .preview-side-btn {
+    pointer-events: auto;
+  }
+
+  .preview-side-btn {
+    position: absolute;
+    top: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-full);
+    background: color-mix(in oklch, var(--bg-primary) 72%, transparent);
+    color: var(--text-primary);
+    backdrop-filter: blur(14px) saturate(160%);
+    -webkit-backdrop-filter: blur(14px) saturate(160%);
+    pointer-events: none;
+    opacity: 0.55;
+    transform: translateY(-50%);
+    transition:
+      opacity var(--duration-fast) var(--ease-out),
+      background var(--duration-fast) var(--ease-out),
+      border-color var(--duration-fast) var(--ease-out),
+      transform var(--duration-fast) var(--ease-out);
+
+    &:hover,
+    &:focus-visible {
+      opacity: 1;
+      background: color-mix(in oklch, var(--bg-primary) 90%, transparent);
+      transform: translateY(-50%) scale(1.05);
+    }
+
+    &:active {
+      transform: translateY(-50%) scale(0.97);
+    }
+
+    & .icon {
+      width: 22px;
+      height: 22px;
+    }
+  }
+
+  .preview-prev {
+    left: var(--sp-6);
+  }
+
+  .preview-next {
+    right: var(--sp-6);
+  }
+
+  .preview-counter {
+    grid-column: 2;
+    justify-self: center;
+    flex-shrink: 0;
+    min-width: 3.5em;
+    padding: 2px var(--sp-2);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    text-align: center;
+    white-space: nowrap;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-full);
+
+    &:empty {
+      visibility: hidden;
+    }
+  }
+
+  @media (width <= 640px) {
+    .preview-side-btn {
+      width: 40px;
+      height: 40px;
+    }
+
+    .preview-prev {
+      left: var(--sp-3);
+    }
+
+    .preview-next {
+      right: var(--sp-3);
+    }
+  }
+
+  @media (hover: none) {
+    .preview-nav {
+      opacity: 1;
+    }
+
+    .preview-side-btn {
+      opacity: 0.8;
+      pointer-events: auto;
+    }
+  }
+
+  @media (width <= 480px) {
+    .preview-counter {
+      display: none;
+    }
+  }
+
   /* Skeleton — inherits file-browser layout variables */
   .skeleton-card {
     border-radius: var(--radius-lg);
@@ -1560,34 +1721,76 @@
   /* Paste hint — absolute positioning within file-browser container */
   .paste-hint {
     position: fixed;
-    bottom: var(--sp-8);
+    bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
     left: 50%;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    text-wrap: nowrap;
-    gap: var(--sp-1);
-    font-size: var(--text-xs);
-    color: var(--text-tertiary);
-    pointer-events: none;
     z-index: 10;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    max-width: calc(100vw - var(--sp-8));
+    padding: 6px 12px 6px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-full);
+    background: color-mix(in oklch, var(--bg-primary) 82%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    line-height: 1.4;
+    white-space: nowrap;
+    pointer-events: none;
+    transform: translateX(-50%);
+    backdrop-filter: blur(12px) saturate(160%);
+    -webkit-backdrop-filter: blur(12px) saturate(160%);
+    transition:
+      opacity var(--duration-normal) var(--ease-out),
+      visibility var(--duration-normal);
 
     & kbd {
-      display: inline-block;
-      padding: 1px 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      padding: 1px 6px;
       font-family: var(--font-mono);
       font-size: 10px;
-      line-height: 1.4;
-      color: var(--text-tertiary);
-      background: var(--bg-secondary);
-      border: 1px solid var(--border-subtle);
+      line-height: 1.5;
+      color: var(--text-secondary);
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
       border-radius: var(--radius-sm);
     }
+  }
 
-    /* Hide on mobile — no keyboard shortcuts available */
-    @media (width <= 640px) {
+  .paste-hint-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex-shrink: 0;
+  }
+
+  .paste-hint-plus {
+    color: var(--text-tertiary);
+    font-size: 10px;
+  }
+
+  /* The hint is only useful with a desktop keyboard; hide it for touch and
+     reserve a little bottom padding so the last grid row is not covered. */
+  @media (hover: none), (pointer: coarse), (width <= 640px) {
+    .paste-hint {
       display: none;
     }
+  }
+
+  @media (width > 640px) and (hover: hover) {
+    .file-browser {
+      padding-bottom: calc(var(--sp-10) + env(safe-area-inset-bottom, 0px));
+    }
+  }
+
+  /* Avoid covering the hint during unrelated overlays. */
+  #app:has(#upload-panel:not([hidden])) .paste-hint,
+  #app.batch-mode .paste-hint {
+    opacity: 0;
+    visibility: hidden;
   }
 
   /* Hero Section */

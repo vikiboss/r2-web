@@ -7,6 +7,7 @@ export const VIEW_KEY = 'r2-manager-view'
 export const DENSITY_KEY = 'r2-manager-density'
 export const SORT_BY_KEY = 'r2-manager-sort-by'
 export const SORT_ORDER_KEY = 'r2-manager-sort-order'
+export const LAST_DIR_KEY = 'r2-manager-last-dir'
 export const PAGE_SIZE = 300
 export const TOAST_DURATION = 3000
 export const MAX_UPLOAD_SIZE = 1024 ** 4 // 1 TiB

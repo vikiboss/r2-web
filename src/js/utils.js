@@ -1,5 +1,5 @@
 import dayjs from 'dayjs'
-import { IMAGE_RE, VIDEO_RE, AUDIO_RE, DOCUMENT_RE, ARCHIVE_RE, CODE_RE, TEXT_RE } from './constants.js'
+import { IMAGE_RE, VIDEO_RE, AUDIO_RE, DOCUMENT_RE, ARCHIVE_RE, CODE_RE, TEXT_RE, LAST_DIR_KEY } from './constants.js'
 import { getCurrentLang, t } from './i18n.js'
 
 /** @type {<T extends HTMLElement = HTMLElement>(sel: string, ctx?: ParentNode) => T} */
@@ -134,6 +134,12 @@ const MIME_TYPES = /** @type {Record<string, string>} */ ({
   ico: 'image/x-icon',
   bmp: 'image/bmp',
   avif: 'image/avif',
+  apng: 'image/apng',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  jfif: 'image/jpeg',
   mp4: 'video/mp4',
   avi: 'video/x-msvideo',
   mkv: 'video/x-matroska',
@@ -147,9 +153,22 @@ const MIME_TYPES = /** @type {Record<string, string>} */ ({
   aac: 'audio/aac',
   m4a: 'audio/mp4',
   opus: 'audio/ogg',
+  oga: 'audio/ogg',
+  weba: 'audio/webm',
+  mid: 'audio/midi',
+  midi: 'audio/midi',
+  m3u8: 'application/vnd.apple.mpegurl',
+  wasm: 'application/wasm',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  eot: 'application/vnd.ms-fontobject',
   wma: 'audio/x-ms-wma',
   json: 'application/json',
   jsonl: 'application/jsonl',
+  map: 'application/json',
+  graphql: 'application/graphql',
   webmanifest: 'application/manifest+json',
   xml: 'application/xml',
   pdf: 'application/pdf',
@@ -166,6 +185,17 @@ const MIME_TYPES = /** @type {Record<string, string>} */ ({
   yaml: 'application/x-yaml',
   yml: 'application/x-yaml',
   toml: 'application/toml',
+  cfg: 'text/plain',
+  conf: 'text/plain',
+  properties: 'text/plain',
+  tsv: 'text/tab-separated-values',
+  ics: 'text/calendar',
+  vcf: 'text/vcard',
+  scss: 'text/x-scss',
+  sass: 'text/x-sass',
+  less: 'text/x-less',
+  vue: 'text/plain',
+  svelte: 'text/plain',
   ini: 'text/plain',
   log: 'text/plain',
   sh: 'application/x-sh',
@@ -204,10 +234,20 @@ const MIME_TYPES = /** @type {Record<string, string>} */ ({
   bz2: 'application/x-bzip2',
   xz: 'application/x-xz',
   tgz: 'application/gzip',
+  zst: 'application/zstd',
+  epub: 'application/epub+zip',
   lrc: 'application/lrc',
   cert: 'application/x-x509-ca-cert',
   pem: 'application/x-x509-ca-cert',
   key: 'application/pgp-keys',
+})
+
+/** Well-known extensionless filenames. */
+const SPECIAL_FILE_NAMES = /** @type {Record<string, string>} */ ({
+  dockerfile: 'text/plain',
+  makefile: 'text/plain',
+  license: 'text/plain',
+  readme: 'text/plain',
 })
 
 /** @param {string} key @returns {string} */
@@ -215,9 +255,24 @@ function getMimeType(key) {
   const name = extractFileName(key).toLowerCase()
   const ext = getExtension(name).toLowerCase()
   if (ext && MIME_TYPES[ext]) return MIME_TYPES[ext]
-  // Dotfiles such as `.env` / `.gitignore` have no extension but still have a MIME type.
+  // Dotfiles / extensionless well-known names (`.env`, `Dockerfile`, `README`).
   if (name.startsWith('.') && MIME_TYPES[name.slice(1)]) return MIME_TYPES[name.slice(1)]
+  if (!ext && SPECIAL_FILE_NAMES[name]) return SPECIAL_FILE_NAMES[name]
   return 'application/octet-stream'
+}
+
+/**
+ * Resolve the Content-Type for an upload. The extension-based mapping is
+ * preferred when known because drag/drop File objects often report an empty or
+ * generic type (e.g. application/octet-stream) even for well-known formats.
+ * @param {string} name
+ * @param {string} [declaredType]
+ * @returns {string}
+ */
+function getUploadContentType(name, declaredType = '') {
+  const byExtension = getMimeType(name)
+  if (byExtension !== 'application/octet-stream') return byExtension
+  return declaredType || byExtension
 }
 
 /** @param {string} key @returns {string} */
@@ -262,6 +317,47 @@ async function applyFilenameTemplate(template, file) {
     .replace(/^\/+/, '')
     .replace(/\/+$/, '')
   return result || originalName
+}
+
+/**
+ * Last visited folder, persisted per account/bucket.
+ * @param {string} bucketId
+ * @returns {string}
+ */
+function getLastPrefix(bucketId) {
+  if (!bucketId) return ''
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAST_DIR_KEY) || '{}')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ''
+    const prefix = /** @type {Record<string, unknown>} */ (raw)[bucketId]
+    if (typeof prefix !== 'string' || prefix.startsWith('/')) return ''
+    return prefix === '' || prefix.endsWith('/') ? prefix : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Persist the last visited folder for an account/bucket.
+ * @param {string} bucketId
+ * @param {string} prefix
+ */
+function saveLastPrefix(bucketId, prefix) {
+  if (!bucketId) return
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAST_DIR_KEY) || '{}')
+    /** @type {Record<string, string>} */
+    const map = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    if (prefix && !prefix.startsWith('/')) {
+      map[bucketId] = prefix.endsWith('/') ? prefix : prefix + '/'
+    } else {
+      delete map[bucketId]
+    }
+    if (Object.keys(map).length === 0) localStorage.removeItem(LAST_DIR_KEY)
+    else localStorage.setItem(LAST_DIR_KEY, JSON.stringify(map))
+  } catch {
+    /* localStorage can be unavailable in private/restricted contexts */
+  }
 }
 
 /**
@@ -324,10 +420,13 @@ export {
   getExtension,
   getBaseName,
   getMimeType,
+  getUploadContentType,
   encodeS3Key,
   computeFileHash,
   applyFilenameTemplate,
   escapeHtml,
   triggerDownload,
   runWithConcurrency,
+  getLastPrefix,
+  saveLastPrefix,
 }

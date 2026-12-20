@@ -16,9 +16,9 @@ class FilePreview {
   #currentKey = ''
   #currentText = ''
   #currentUrl = ''
-  /** @type {HTMLImageElement | null} */
-  #currentImage = null
-  #currentImageLoaded = false
+  /** @type {Array<{ key: string; size?: number; lastModified?: number }>} */
+  #items = []
+  #index = -1
 
   /** @param {R2Client} r2 @param {UIManager} ui */
   constructor(r2, ui) {
@@ -27,12 +27,7 @@ class FilePreview {
     const dialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
     dialog.addEventListener('close', () => {
       this.#previewToken++
-      dialog.querySelectorAll('video, audio').forEach((el) => {
-        const media = /** @type {HTMLMediaElement} */ (el)
-        media.pause()
-        media.removeAttribute('src')
-        media.load()
-      })
+      this.#stopMedia()
       // Do not keep the full-resolution preview image/text in a closed dialog:
       // retaining decoded images there was a significant memory leak.
       dialog.querySelectorAll('img').forEach((img) => img.removeAttribute('src'))
@@ -41,9 +36,77 @@ class FilePreview {
       this.#currentKey = ''
       this.#currentText = ''
       this.#currentUrl = ''
-      this.#currentImage = null
-      this.#currentImageLoaded = false
+      this.#items = []
+      this.#index = -1
+      this.#updateNavigation()
     })
+
+    // A mouse click must not leave focus on the arrow: focus-within would keep
+    // the arrows visible even after the pointer leaves the image. Move focus
+    // to the dialog panel instead so arrow-key navigation keeps working.
+    const focusPreviewPanel = () => {
+      const panel = /** @type {HTMLElement | null} */ (dialog.querySelector('.dialog-panel'))
+      panel?.focus({ preventScroll: true })
+    }
+    $('#preview-prev').addEventListener('click', (event) => {
+      void this.prev()
+      if (event.detail > 0) focusPreviewPanel()
+    })
+    $('#preview-next').addEventListener('click', (event) => {
+      void this.next()
+      if (event.detail > 0) focusPreviewPanel()
+    })
+
+    dialog.addEventListener('keydown', (/** @type {KeyboardEvent} */ event) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+      if (this.#items.length < 2) return
+      const target = event.target
+      if (
+        target instanceof Element &&
+        target.closest('input, textarea, select, audio, video, [contenteditable="true"]')
+      ) {
+        return
+      }
+      event.preventDefault()
+      if (event.key === 'ArrowLeft') void this.prev()
+      else void this.next()
+    })
+  }
+
+  #stopMedia() {
+    const dialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
+    dialog.querySelectorAll('video, audio').forEach((el) => {
+      const media = /** @type {HTMLMediaElement} */ (el)
+      media.pause()
+      media.removeAttribute('src')
+      media.load()
+    })
+  }
+
+  #updateNavigation() {
+    const nav = $('#preview-nav')
+    if (!nav) return
+    const multiple = this.#items.length > 1 && this.#index >= 0
+    nav.hidden = !multiple
+    const counter = $('#preview-counter')
+    if (counter) counter.textContent = multiple ? `${this.#index + 1} / ${this.#items.length}` : ''
+  }
+
+  async next() {
+    await this.#step(1)
+  }
+
+  async prev() {
+    await this.#step(-1)
+  }
+
+  /** @param {number} direction */
+  async #step(direction) {
+    if (this.#items.length < 2 || this.#index < 0) return
+    const nextIndex = (this.#index + direction + this.#items.length) % this.#items.length
+    this.#index = nextIndex
+    await this.preview(this.#items[nextIndex], this.#items)
   }
 
   get currentKey() {
@@ -66,34 +129,50 @@ class FilePreview {
     return span
   }
 
-  /** @param {{key: string, size?: number, lastModified?: number}} item */
-  async preview(item) {
+  /**
+   * @param {{key: string, size?: number, lastModified?: number}} item
+   * @param {Array<{key: string, size?: number, lastModified?: number}>} [items]
+   */
+  async preview(item, items = []) {
     const key = item.key
+    let collection = items.length > 0 ? [...items] : [item]
+    let index = collection.findIndex((entry) => entry.key === key)
+    if (index < 0) {
+      collection = [item]
+      index = 0
+    }
+    this.#items = collection
+    this.#index = index
+    this.#updateNavigation()
     const token = ++this.#previewToken
     this.#currentKey = key
     this.#currentText = ''
     this.#currentUrl = ''
-    this.#currentImage = null
-    this.#currentImageLoaded = false
     const dialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
     const body = $('#preview-body')
     const footer = $('#preview-footer')
     const filename = $('#preview-filename')
     const copyBtn = /** @type {HTMLElement} */ ($('#preview-copy'))
     const copyTextBtn = /** @type {HTMLElement} */ ($('#preview-copy-text'))
-    const copyImageBtn = /** @type {HTMLElement} */ ($('#preview-copy-image'))
 
     filename.textContent = extractFileName(key)
+    this.#stopMedia()
     body.replaceChildren()
     this.#showMessage(t('previewLoading'))
     footer.replaceChildren()
     footer.classList.remove('bordered')
-    copyBtn.hidden = true
+    // The copy-link action is available for every object, including types that
+    // cannot be previewed. It only hides if no URL can be generated.
+    copyBtn.dataset.tooltip = t('copyLink')
+    copyBtn.hidden = false
     copyTextBtn.hidden = true
-    copyImageBtn.hidden = true
     if (!dialog.open) dialog.showModal()
 
     try {
+      const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
+      if (token !== this.#previewToken) return
+      this.#currentUrl = url
+
       let head = null
       try {
         head = await this.#r2.headObject(key)
@@ -118,25 +197,13 @@ class FilePreview {
       }
 
       if (IMAGE_RE.test(key)) {
-        const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-        if (token !== this.#previewToken) return
-        this.#currentUrl = url
         body.replaceChildren()
         const img = document.createElement('img')
-        this.#currentImage = img
         img.decoding = 'async'
-        img.addEventListener(
-          'load',
-          () => {
-            if (this.#currentImage === img) this.#currentImageLoaded = true
-          },
-          { once: true },
-        )
         img.addEventListener(
           'error',
           () => {
-            if (this.#currentImage !== img) return
-            this.#currentImageLoaded = false
+            if (token !== this.#previewToken) return
             this.#showMessage(t('previewImageFailed'), true)
           },
           { once: true },
@@ -144,14 +211,7 @@ class FilePreview {
         img.src = url
         img.alt = extractFileName(key)
         body.appendChild(img)
-        copyImageBtn.dataset.tooltip = t('copyImage')
-        copyImageBtn.hidden = false
-        copyBtn.dataset.tooltip = t('copyLink')
-        copyBtn.hidden = false
       } else if (VIDEO_RE.test(key)) {
-        const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-        if (token !== this.#previewToken) return
-        this.#currentUrl = url
         body.replaceChildren()
         const video = document.createElement('video')
         video.src = url
@@ -159,27 +219,14 @@ class FilePreview {
         video.playsInline = true
         video.preload = 'metadata'
         body.appendChild(video)
-        copyBtn.dataset.tooltip = t('copyLink')
-        copyBtn.hidden = false
       } else if (AUDIO_RE.test(key)) {
-        const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-        if (token !== this.#previewToken) return
-        this.#currentUrl = url
         body.replaceChildren()
         const audio = document.createElement('audio')
         audio.src = url
         audio.controls = true
         audio.preload = 'metadata'
         body.appendChild(audio)
-        copyBtn.dataset.tooltip = t('copyLink')
-        copyBtn.hidden = false
       } else if (TEXT_RE.test(key)) {
-        const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-        if (token !== this.#previewToken) return
-        this.#currentUrl = url
-        copyBtn.dataset.tooltip = t('copyLink')
-        copyBtn.hidden = false
-
         if (contentLength > TEXT_PREVIEW_LIMIT) {
           this.#showMessage(t('previewTooLarge', { size: filesize(TEXT_PREVIEW_LIMIT, { standard: 'iec' }) }))
           return
@@ -210,6 +257,7 @@ class FilePreview {
       }
     } catch (/** @type {any} */ err) {
       if (token !== this.#previewToken) return
+      if (!this.#currentUrl) copyBtn.hidden = true
       this.#showMessage(getErrorText(err), true)
     }
   }
@@ -226,79 +274,26 @@ class FilePreview {
   }
 
   async copyCurrentLink() {
-    if (!this.#currentUrl) return
-    try {
-      await navigator.clipboard.writeText(this.#currentUrl)
-      this.#ui.toast(t('linkCopied'), 'success')
-    } catch {
-      await this.#ui.prompt(t('copyLink'), t('copyUrl'), this.#currentUrl)
-    }
-  }
-
-  /** @param {HTMLImageElement} img @returns {Promise<Blob>} */
-  #imageToPng(img) {
-    return new Promise((resolve, reject) => {
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const context = canvas.getContext('2d')
-      if (!context || !canvas.width || !canvas.height) {
-        reject(new Error('Image is not ready'))
+    let url = this.#currentUrl
+    const key = this.#currentKey
+    if (!url && key) {
+      // The button stays visible while a preview is loading; resolve the URL on
+      // demand instead of silently doing nothing.
+      try {
+        url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
+        if (key === this.#currentKey) this.#currentUrl = url
+      } catch (/** @type {any} */ err) {
+        this.#ui.toast(getErrorText(err), 'error')
+        $('#preview-copy').hidden = true
         return
       }
-      try {
-        context.drawImage(img, 0, 0)
-        canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Failed to convert image'))), 'image/png')
-      } catch (err) {
-        reject(err)
-      }
-    })
-  }
-
-  /** @param {string} key @returns {Promise<Blob>} */
-  async #fetchImageAsPng(key) {
-    const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-    const res = await fetch(url)
-    if (!res.ok) throw new Error(`Failed to fetch image: ${res.status}`)
-    const blob = await res.blob()
-    const objectUrl = URL.createObjectURL(blob)
-    try {
-      const img = new Image()
-      await new Promise((resolve, reject) => {
-        img.addEventListener('load', resolve, { once: true })
-        img.addEventListener('error', reject, { once: true })
-        img.src = objectUrl
-      })
-      return await this.#imageToPng(img)
-    } finally {
-      URL.revokeObjectURL(objectUrl)
     }
-  }
-
-  async copyCurrentImage() {
-    const key = this.#currentKey
-    const image = this.#currentImage
-    if (!key || !image) return
-    if (!navigator.clipboard?.write) {
-      this.#ui.toast(t('copyImageNotSupported'), 'error')
-      return
-    }
+    if (!url) return
     try {
-      let pngBlob
-      if (this.#currentImageLoaded) {
-        try {
-          pngBlob = await this.#imageToPng(image)
-        } catch {
-          pngBlob = await this.#fetchImageAsPng(key)
-        }
-      } else {
-        pngBlob = await this.#fetchImageAsPng(key)
-      }
-      if (key !== this.#currentKey) return
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })])
-      this.#ui.toast(t('copyImageSuccess'), 'success')
+      await navigator.clipboard.writeText(url)
+      this.#ui.toast(t('linkCopied'), 'success')
     } catch {
-      this.#ui.toast(t('copyImageFailed'), 'error')
+      await this.#ui.prompt(t('copyLink'), t('copyUrl'), url)
     }
   }
 

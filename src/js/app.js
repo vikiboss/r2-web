@@ -17,7 +17,7 @@ import { UploadManager } from './upload-manager.js'
 import { R2Client } from './r2-client.js'
 import { UIManager } from './ui-manager.js'
 import { getCurrentLang, setLang, t } from './i18n.js'
-import { $, getErrorText } from './utils.js'
+import { $, getErrorText, getLastPrefix, saveLastPrefix } from './utils.js'
 import dayjs from 'dayjs'
 import { filesize } from 'filesize'
 
@@ -234,6 +234,11 @@ class App {
       size: filesize(MAX_UPLOAD_SIZE, { standard: 'iec' }),
     })
     $('#paste-hint-text').textContent = t('pasteHint')
+    const pasteModifier = $('#paste-hint-modifier')
+    if (pasteModifier) {
+      const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent)
+      pasteModifier.textContent = isMac ? '⌘' : 'Ctrl'
+    }
 
     $('#load-more-btn').textContent = t('loadMore')
     this.#explorer?.updateCountDisplay()
@@ -245,7 +250,6 @@ class App {
     $('[data-action="copyUrl"] span').textContent = t('copyUrl')
     $('[data-action="copyMarkdown"] span').textContent = t('copyMarkdown')
     $('[data-action="copyHtml"] span').textContent = t('copyHtml')
-    $('[data-action="copyImage"] span').textContent = t('copyImage')
     $('[data-action="copyPresigned"] span').textContent = t('copyPresigned')
     $('[data-action="shareQr"] span').textContent = t('shareQr')
     $('[data-action="editContentType"] span').textContent = t('editContentType')
@@ -259,10 +263,11 @@ class App {
     $('#logout-btn').dataset.tooltip = t('logout')
     $('#refresh-btn').dataset.tooltip = t('refresh')
     $('#preview-copy-text').dataset.tooltip = t('copyText')
-    $('#preview-copy-image').dataset.tooltip = t('copyImage')
     $('#preview-copy').dataset.tooltip = t('copyLink')
     $('#preview-download').dataset.tooltip = t('download')
     $('#preview-close').dataset.tooltip = t('close')
+    $('#preview-prev').dataset.tooltip = t('previewPrev')
+    $('#preview-next').dataset.tooltip = t('previewNext')
     $('#file-qr-close').dataset.tooltip = t('close')
     $('#view-grid-btn').dataset.tooltip = t('viewGrid')
     $('#view-list-btn').dataset.tooltip = t('viewList')
@@ -325,6 +330,7 @@ class App {
       this.#updateSelectAllBtn()
     })
     this.#explorer.setOnAuthError((err) => this.#handleAuthFailure(err))
+    this.#explorer.setOnNavigate((prefix) => saveLastPrefix(this.#r2.getBucketId(), prefix))
 
     this.#restoreViewPrefs()
     this.#upload.initDragDrop()
@@ -346,11 +352,31 @@ class App {
 
     this.#hideHero()
     $('#app').hidden = false
+
+    // Restore the last folder for this account/bucket. Navigate immediately so
+    // the explorer's currentPrefix is never briefly '' (root) while the restore
+    // is being validated — drag/drop uploads during that gap used to land at
+    // the bucket root.
+    const initialPrefix = getLastPrefix(this.#r2.getBucketId())
     try {
-      await this.#explorer.navigate('')
+      await this.#explorer.navigate(initialPrefix)
     } catch (/** @type {any} */ err) {
       console.error(err)
       this.#ui.toast(getErrorText(err), 'error')
+    }
+
+    // Only if the restored folder loaded nothing, check whether it still exists
+    // and fall back to the root if it was removed from the bucket.
+    if (initialPrefix && this.#config.isValid() && this.#explorer.itemCount === 0) {
+      try {
+        const exists = await this.#r2.prefixExists(initialPrefix)
+        if (!exists && this.#explorer.currentPrefix === initialPrefix) {
+          saveLastPrefix(this.#r2.getBucketId(), '')
+          await this.#explorer.navigate('')
+        }
+      } catch {
+        /* keep the restored folder and let navigation/retry surface errors */
+      }
     }
   }
 
@@ -859,11 +885,14 @@ class App {
         if (card.dataset.isFolder === 'true') {
           /** @type {FileExplorer} */ this.#explorer.navigate(card.dataset.key ?? '')
         } else {
-          /** @type {FilePreview} */ this.#preview.preview({
-            key: card.dataset.key ?? '',
-            size: Number(card.dataset.size ?? 0),
-            lastModified: Number(card.dataset.mod ?? 0),
-          })
+          /** @type {FilePreview} */ this.#preview.preview(
+            {
+              key: card.dataset.key ?? '',
+              size: Number(card.dataset.size ?? 0),
+              lastModified: Number(card.dataset.mod ?? 0),
+            },
+            /** @type {FileExplorer} */ (this.#explorer).getPreviewItems(),
+          )
         }
       }
     })
@@ -911,11 +940,14 @@ class App {
 
       switch (action) {
         case 'preview':
-          /** @type {FilePreview} */ this.#preview.preview({
-            key,
-            size: Number(menu.dataset.size ?? 0),
-            lastModified: Number(menu.dataset.mod ?? 0),
-          })
+          /** @type {FilePreview} */ this.#preview.preview(
+            {
+              key,
+              size: Number(menu.dataset.size ?? 0),
+              lastModified: Number(menu.dataset.mod ?? 0),
+            },
+            /** @type {FileExplorer} */ (this.#explorer).getPreviewItems(),
+          )
           break
         case 'download':
           /** @type {FileOperations} */ this.#ops.download(key)
@@ -931,9 +963,6 @@ class App {
           break
         case 'copyHtml':
           /** @type {FileOperations} */ this.#ops.copyAs(key, 'html')
-          break
-        case 'copyImage':
-          /** @type {FileOperations} */ this.#ops.copyImage(key)
           break
         case 'copyPresigned':
           /** @type {FileOperations} */ this.#ops.copyAs(key, 'presigned')
@@ -1002,9 +1031,6 @@ class App {
     $('#preview-download').addEventListener('click', () => /** @type {FilePreview} */ (this.#preview).downloadCurrent())
     $('#preview-copy-text').addEventListener('click', () =>
       /** @type {FilePreview} */ (this.#preview).copyCurrentText(),
-    )
-    $('#preview-copy-image').addEventListener('click', () =>
-      /** @type {FilePreview} */ (this.#preview).copyCurrentImage(),
     )
     $('#preview-copy').addEventListener('click', () => /** @type {FilePreview} */ (this.#preview).copyCurrentLink())
 
