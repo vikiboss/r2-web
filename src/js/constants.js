@@ -16,6 +16,9 @@ export const MULTIPART_MAX_PARTS = 10_000
 export const MULTIPART_CONCURRENCY = 3
 export const MULTIPART_MAX_RETRIES = 3
 
+export const PRESIGNED_URL_CACHE_TTL = 60 * 60 * 1000 // 1 hour
+export const PRESIGNED_URL_CACHE_MAX = 2000
+
 export const IMAGE_RE = /\.(jpg|jpeg|png|gif|webp|svg|ico|bmp|avif)$/i
 export const COMPRESSIBLE_IMAGE_RE = /\.(jpe?g|png|webp|avif)$/i
 export const TEXT_RE =

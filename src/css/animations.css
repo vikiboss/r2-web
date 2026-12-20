@@ -130,8 +130,7 @@
       scroll-behavior: auto !important;
     }
 
-    .file-card,
-    .file-card-thumb {
+    .file-card {
       animation: none !important;
     }
   }

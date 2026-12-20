@@ -14,6 +14,7 @@ const CACHE_MAX_ENTRIES = 100
 // Very large folders are still browsable, but we stop auto-loading and let the
 // user explicitly request more instead of blocking the UI on thousands of DOM nodes.
 const AUTO_LOAD_LIMIT = 2000
+const MAX_SEEN_THUMBNAIL_URLS = 3000
 const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 class FileExplorer {
@@ -39,6 +40,8 @@ class FileExplorer {
   #onAuthError = null
   #loadGen = 0
   #isLoading = false
+  /** @type {Set<string>} URLs whose bitmap the browser has already decoded. */
+  #seenThumbnailUrls = new Set()
 
   /** @param {R2Client} r2 @param {UIManager} ui */
   constructor(r2, ui) {
@@ -293,6 +296,7 @@ class FileExplorer {
     this.#loadedItems = []
     this.#loadGen++
     this.#isLoading = false
+    this.#seenThumbnailUrls.clear()
     this.#clearGrid()
     this.#ui.hideSkeleton()
     this.#ui.hideErrorState()
@@ -392,7 +396,7 @@ class FileExplorer {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
       </div>`
     } else if (isImage) {
-      iconHtml = `<img class="file-card-thumb" alt="" loading="lazy" decoding="async">`
+      iconHtml = `<span class="file-card-thumb-wrap"><img class="file-card-thumb" alt="" loading="lazy" decoding="async"></span>`
     } else {
       const fileType = getFileType(item.key)
       iconHtml = `<div class="file-card-icon ${fileType}">
@@ -436,17 +440,33 @@ class FileExplorer {
   /** @param {HTMLElement} card @param {string} key */
   async #lazyLoadThumbnail(card, key) {
     try {
-      const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
+      // lastModified makes the presigned-URL cache entry change if the image is
+      // overwritten, while unchanged thumbnails keep the same URL across renders.
+      const version = card.dataset.mod ?? ''
+      const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key, version))
       if (!card.isConnected) return
       const img = /** @type {HTMLImageElement | null} */ (card.querySelector('img.file-card-thumb'))
       if (!img) return
-      img.onload = () => img.classList.add('loaded')
+      if (this.#seenThumbnailUrls.has(url)) {
+        // Cached bitmap: show it immediately instead of replaying the fade
+        // animation on every refresh/sort/render.
+        img.classList.add('no-fade', 'loaded')
+      }
+      img.onload = () => {
+        img.classList.add('loaded')
+        this.#seenThumbnailUrls.add(url)
+        if (this.#seenThumbnailUrls.size > MAX_SEEN_THUMBNAIL_URLS) {
+          const oldest = this.#seenThumbnailUrls.values().next().value
+          if (oldest !== undefined) this.#seenThumbnailUrls.delete(oldest)
+        }
+      }
       img.onerror = () => {
         // Fall back to the generic file icon instead of leaving a broken image.
         const fallback = document.createElement('div')
         fallback.className = 'file-card-icon image'
         fallback.innerHTML = getFileIconSvg('image')
-        img.replaceWith(fallback)
+        const target = img.closest('.file-card-thumb-wrap') ?? img
+        target.replaceWith(fallback)
       }
       img.src = url
     } catch {

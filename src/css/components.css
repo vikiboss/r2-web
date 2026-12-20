@@ -870,10 +870,10 @@
     gap: var(--sp-3);
 
     & .file-card-icon,
-    & .file-card-thumb {
+    & .file-card-thumb-wrap {
       flex-shrink: 0;
     }
-    & .file-card-thumb {
+    & .file-card-thumb-wrap {
       width: var(--fb-icon);
       height: var(--fb-icon);
     }
@@ -925,7 +925,7 @@
         opacity: 1;
         position: static;
       }
-      & .file-card-thumb {
+      & .file-card-thumb-wrap {
         width: 40px;
         aspect-ratio: 1;
         flex-shrink: 0;
@@ -972,23 +972,34 @@
     }
   }
 
-  .file-card-thumb {
+  /* The wrapper owns the static placeholder, so the image can fade over it
+     without the placeholder (and rounded corners) disappearing mid-transition. */
+  .file-card-thumb-wrap {
+    display: block;
     width: 100%;
     aspect-ratio: 1;
-    object-fit: cover;
+    flex-shrink: 0;
     border-radius: var(--radius-md);
     background: var(--bg-secondary);
-    animation: skeleton-pulse 1.5s ease-in-out infinite;
-    filter: blur(12px);
-    scale: 1.08;
-    transition:
-      filter var(--duration-slow) var(--ease-out),
-      scale var(--duration-slow) var(--ease-out);
+    overflow: hidden;
+  }
+
+  .file-card-thumb {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    transition: opacity var(--duration-normal) var(--ease-out);
 
     &.loaded {
-      animation: none;
-      filter: none;
-      scale: 1;
+      opacity: 1;
+    }
+
+    /* Already-loaded URLs (e.g. after refresh/sort) appear immediately;
+       re-fading every cached thumbnail on each render caused a visible flash. */
+    &.no-fade {
+      transition: none;
     }
   }
 

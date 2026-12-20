@@ -1,5 +1,5 @@
 import { AwsClient } from 'aws4fetch'
-import { PAGE_SIZE } from './constants.js'
+import { PAGE_SIZE, PRESIGNED_URL_CACHE_TTL, PRESIGNED_URL_CACHE_MAX } from './constants.js'
 import { encodeS3Key } from './utils.js'
 import { ConfigManager } from './config-manager.js'
 
@@ -34,6 +34,8 @@ class R2Client {
   #client = null
   /** @type {ConfigManager | null} */
   #config = null
+  /** @type {Map<string, { url: string; expiresAt: number }>} */
+  #presignedUrlCache = new Map()
 
   /** @param {ConfigManager} configManager */
   init(configManager) {
@@ -49,6 +51,8 @@ class R2Client {
       // backoff (~50s), leaving the UI stuck on a skeleton before showing an error.
       retries: 2,
     })
+    // A new account/bucket invalidates every previously signed URL.
+    this.#presignedUrlCache.clear()
   }
 
   /** @returns {AwsClient} */
@@ -286,13 +290,41 @@ class R2Client {
     return res
   }
 
-  /** @param {string} key */
-  async getPresignedUrl(key) {
-    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
-    const signed = await this.#aws().sign(url, {
+  /**
+   * Reuse signed URLs per object key for an hour. Re-signing on every render
+   * produced a different URL each time, defeating the browser's image cache.
+   * The optional `version` (e.g. lastModified) makes the cache bust when the
+   * object itself changes, without invalidating unchanged thumbnails.
+   * @param {string} key
+   * @param {string} [version]
+   */
+  async getPresignedUrl(key, version = '') {
+    const cacheKey = version ? `${key}\0${version}` : key
+    const cached = this.#presignedUrlCache.get(cacheKey)
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        // Refresh insertion order so the Map behaves as an LRU cache.
+        this.#presignedUrlCache.delete(cacheKey)
+        this.#presignedUrlCache.set(cacheKey, cached)
+        return cached.url
+      }
+      this.#presignedUrlCache.delete(cacheKey)
+    }
+
+    const url = new URL(`${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`)
+    if (version) url.searchParams.set('v', version)
+    const signed = await this.#aws().sign(url.toString(), {
       method: 'GET',
       aws: { signQuery: true },
     })
+    this.#presignedUrlCache.set(cacheKey, {
+      url: signed.url,
+      expiresAt: Date.now() + PRESIGNED_URL_CACHE_TTL,
+    })
+    if (this.#presignedUrlCache.size > PRESIGNED_URL_CACHE_MAX) {
+      const oldestKey = this.#presignedUrlCache.keys().next().value
+      if (oldestKey !== undefined) this.#presignedUrlCache.delete(oldestKey)
+    }
     return signed.url
   }
 
