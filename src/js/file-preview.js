@@ -33,6 +33,16 @@ class FilePreview {
         media.removeAttribute('src')
         media.load()
       })
+      // Do not keep the full-resolution preview image/text in a closed dialog:
+      // retaining decoded images there was a significant memory leak.
+      dialog.querySelectorAll('img').forEach((img) => img.removeAttribute('src'))
+      $('#preview-body').replaceChildren()
+      $('#preview-footer').replaceChildren()
+      this.#currentKey = ''
+      this.#currentText = ''
+      this.#currentUrl = ''
+      this.#currentImage = null
+      this.#currentImageLoaded = false
     })
   }
 

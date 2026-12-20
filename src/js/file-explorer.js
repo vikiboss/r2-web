@@ -2,6 +2,7 @@ import { filesize } from 'filesize'
 import { IMAGE_RE } from './constants.js'
 import { t } from './i18n.js'
 import { R2Client } from './r2-client.js'
+import { ThumbnailCache } from './thumbnail-cache.js'
 import { UIManager } from './ui-manager.js'
 import { $, formatDate, getErrorText, getErrorMessage, getFileIconSvg, extractFileName, getFileType } from './utils.js'
 
@@ -14,7 +15,7 @@ const CACHE_MAX_ENTRIES = 100
 // Very large folders are still browsable, but we stop auto-loading and let the
 // user explicitly request more instead of blocking the UI on thousands of DOM nodes.
 const AUTO_LOAD_LIMIT = 2000
-const MAX_SEEN_THUMBNAIL_URLS = 3000
+const MAX_SEEN_THUMBNAIL_KEYS = 3000
 const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 class FileExplorer {
@@ -40,8 +41,10 @@ class FileExplorer {
   #onAuthError = null
   #loadGen = 0
   #isLoading = false
-  /** @type {Set<string>} URLs whose bitmap the browser has already decoded. */
-  #seenThumbnailUrls = new Set()
+  /** @type {Set<string>} Thumbnail cache keys already shown in this session. */
+  #seenThumbnailKeys = new Set()
+  #thumbnailCache = new ThumbnailCache()
+  #thumbnailAbort = new AbortController()
 
   /** @param {R2Client} r2 @param {UIManager} ui */
   constructor(r2, ui) {
@@ -176,13 +179,20 @@ class FileExplorer {
     if (grid) grid.innerHTML = ''
   }
 
+  /** Start a new listing generation and abort in-flight thumbnail work. */
+  #bumpLoadGeneration() {
+    this.#loadGen++
+    this.#thumbnailAbort.abort()
+    this.#thumbnailAbort = new AbortController()
+  }
+
   /** @param {string} prefix */
   async navigate(prefix) {
     this.clearSelection()
     this.#prefix = prefix
     this.#continuationToken = ''
     this.#loadedItems = []
-    this.#loadGen++
+    this.#bumpLoadGeneration()
     this.#clearGrid()
     $('#load-more').hidden = true
     $('#item-count').hidden = true
@@ -294,9 +304,9 @@ class FileExplorer {
     this.#prefix = ''
     this.#continuationToken = ''
     this.#loadedItems = []
-    this.#loadGen++
+    this.#bumpLoadGeneration()
     this.#isLoading = false
-    this.#seenThumbnailUrls.clear()
+    this.#seenThumbnailKeys.clear()
     this.#clearGrid()
     this.#ui.hideSkeleton()
     this.#ui.hideErrorState()
@@ -439,39 +449,91 @@ class FileExplorer {
 
   /** @param {HTMLElement} card @param {string} key */
   async #lazyLoadThumbnail(card, key) {
+    const version = card.dataset.mod ?? ''
+    const cacheKey = `${this.#r2.getBucketId()}|${key}|${version}`
+    const generation = this.#loadGen
+    const signal = this.#thumbnailAbort.signal
     try {
-      // lastModified makes the presigned-URL cache entry change if the image is
-      // overwritten, while unchanged thumbnails keep the same URL across renders.
-      const version = card.dataset.mod ?? ''
-      const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key, version))
+      const url = await this.#thumbnailCache.get(
+        cacheKey,
+        async () => {
+          if (signal.aborted || generation !== this.#loadGen) throw new Error('THUMBNAIL_STALE')
+
+          /** @type {string[]} */
+          const sources = []
+          const publicUrl = this.#r2.getPublicUrl(key)
+          if (publicUrl) sources.push(publicUrl)
+          sources.push(await this.#r2.getPresignedUrl(key, version))
+
+          for (const sourceUrl of sources) {
+            if (signal.aborted || generation !== this.#loadGen) throw new Error('THUMBNAIL_STALE')
+            try {
+              const response = await fetch(sourceUrl, { signal })
+              if (signal.aborted || generation !== this.#loadGen) throw new Error('THUMBNAIL_STALE')
+              if (!response.ok) continue
+              const blob = await response.blob()
+              if (signal.aborted || generation !== this.#loadGen) throw new Error('THUMBNAIL_STALE')
+              if (blob.size > 0 && (!blob.type || blob.type.startsWith('image/'))) return blob
+            } catch (error) {
+              if (signal.aborted || generation !== this.#loadGen) throw new Error('THUMBNAIL_STALE')
+              if (error instanceof Error && error.message === 'THUMBNAIL_STALE') throw error
+              /* try the next source URL (e.g. public domain CORS is not configured) */
+            }
+          }
+          throw new Error('Failed to load image')
+        },
+        String(generation),
+      )
+
       if (!card.isConnected) return
       const img = /** @type {HTMLImageElement | null} */ (card.querySelector('img.file-card-thumb'))
       if (!img) return
-      if (this.#seenThumbnailUrls.has(url)) {
-        // Cached bitmap: show it immediately instead of replaying the fade
-        // animation on every refresh/sort/render.
+
+      if (this.#seenThumbnailKeys.has(cacheKey)) {
+        // Already generated in this session: do not replay the fade animation
+        // on refresh/sort/render.
         img.classList.add('no-fade', 'loaded')
       }
       img.onload = () => {
         img.classList.add('loaded')
-        this.#seenThumbnailUrls.add(url)
-        if (this.#seenThumbnailUrls.size > MAX_SEEN_THUMBNAIL_URLS) {
-          const oldest = this.#seenThumbnailUrls.values().next().value
-          if (oldest !== undefined) this.#seenThumbnailUrls.delete(oldest)
+        this.#seenThumbnailKeys.add(cacheKey)
+        if (this.#seenThumbnailKeys.size > MAX_SEEN_THUMBNAIL_KEYS) {
+          const oldest = this.#seenThumbnailKeys.values().next().value
+          if (oldest !== undefined) this.#seenThumbnailKeys.delete(oldest)
         }
       }
       img.onerror = () => {
-        // Fall back to the generic file icon instead of leaving a broken image.
-        const fallback = document.createElement('div')
-        fallback.className = 'file-card-icon image'
-        fallback.innerHTML = getFileIconSvg('image')
-        const target = img.closest('.file-card-thumb-wrap') ?? img
-        target.replaceWith(fallback)
+        void this.#thumbnailCache.remove(cacheKey)
+        this.#showThumbnailFallback(img)
       }
       img.src = url
-    } catch {
-      /* ignore thumbnail failures */
+    } catch (error) {
+      if (error instanceof Error && error.message === 'THUMBNAIL_STALE') return
+      if (!card.isConnected) return
+      const img = /** @type {HTMLImageElement | null} */ (card.querySelector('img.file-card-thumb'))
+      if (!img) return
+
+      // Client-side thumbnail generation failed (for example a bucket whose
+      // CORS blocks fetch). Fall back to the original image as a last resort.
+      try {
+        const fallbackUrl = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key, version))
+        if (!card.isConnected) return
+        img.onload = () => img.classList.add('loaded')
+        img.onerror = () => this.#showThumbnailFallback(img)
+        img.src = fallbackUrl
+      } catch {
+        this.#showThumbnailFallback(img)
+      }
     }
+  }
+
+  /** @param {HTMLImageElement} img */
+  #showThumbnailFallback(img) {
+    const fallback = document.createElement('div')
+    fallback.className = 'file-card-icon image'
+    fallback.innerHTML = getFileIconSvg('image')
+    const target = img.closest('.file-card-thumb-wrap') ?? img
+    target.replaceWith(fallback)
   }
 
   #updateBreadcrumb() {
@@ -509,7 +571,7 @@ class FileExplorer {
     this.invalidateCache(this.#prefix)
     this.#continuationToken = ''
     this.#loadedItems = []
-    this.#loadGen++
+    this.#bumpLoadGeneration()
     this.#isLoading = false
     this.#clearGrid()
     $('#load-more').hidden = true

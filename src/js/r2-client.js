@@ -349,6 +349,12 @@ class R2Client {
     return signed.url
   }
 
+  /** Stable identifier for the current account + bucket, used by client caches. */
+  getBucketId() {
+    const cfg = this.#cfg().get()
+    return `${cfg.accountId}/${cfg.bucket}`
+  }
+
   /** @param {string} key */
   getPublicUrl(key) {
     const cfg = this.#cfg().get()
