@@ -6,6 +6,11 @@
     line-height: 1.5;
     color: var(--text-primary);
     background: var(--bg-primary);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    accent-color: var(--accent);
   }
 
   h1,

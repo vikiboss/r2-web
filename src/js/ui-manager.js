@@ -1,11 +1,27 @@
-import QRCode from 'qrcode'
 import { IMAGE_RE, VIDEO_RE, AUDIO_RE, TOAST_DURATION, THEME_KEY } from './constants.js'
 import { t } from './i18n.js'
 import { $, extractFileName } from './utils.js'
 
 class UIManager {
+  /** @type {Promise<unknown>} */
+  #modalChain = Promise.resolve()
+
+  /**
+   * Serialize modal dialogs so two concurrent actions can never call
+   * showModal() on the same dialog (or stack modal dialogs unexpectedly).
+   * @template T
+   * @param {() => Promise<T>} task
+   * @returns {Promise<T>}
+   */
+  #enqueueModal(task) {
+    const run = this.#modalChain.then(task, task)
+    this.#modalChain = run.catch(() => {})
+    return run
+  }
+
   initTheme() {
-    const saved = localStorage.getItem(THEME_KEY) || 'auto'
+    const storedTheme = localStorage.getItem(THEME_KEY)
+    const saved = storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'auto' ? storedTheme : 'auto'
 
     if (saved === 'auto') {
       const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -15,7 +31,7 @@ class UIManager {
     }
 
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
-      if (localStorage.getItem(THEME_KEY) === 'auto') {
+      if ((localStorage.getItem(THEME_KEY) || 'auto') === 'auto') {
         const apply = () => {
           document.documentElement.setAttribute('data-theme', e.matches ? 'dark' : 'light')
         }
@@ -44,6 +60,7 @@ class UIManager {
 
   /** @param {string} theme - 'light' | 'dark' | 'auto' */
   setTheme(theme) {
+    if (theme !== 'light' && theme !== 'dark' && theme !== 'auto') theme = 'auto'
     let effectiveTheme = theme
 
     if (theme === 'auto') {
@@ -80,7 +97,8 @@ class UIManager {
       info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
     }
 
-    const openDialog = /** @type {HTMLDialogElement | null} */ (document.querySelector('dialog[open]'))
+    const openDialogs = document.querySelectorAll('dialog[open]')
+    const openDialog = /** @type {HTMLDialogElement | undefined} */ (openDialogs[openDialogs.length - 1])
 
     let container
     if (openDialog) {
@@ -172,8 +190,8 @@ class UIManager {
       count = density === 'compact' ? 8 : density === 'loose' ? 5 : 6
     } else {
       const gridMin = density === 'compact' ? 120 : density === 'loose' ? 200 : 160
-      const availableWidth = Math.max(window.innerWidth - 320, 600)
-      const cols = Math.floor(availableWidth / (gridMin + 16))
+      const availableWidth = Math.max(browser.clientWidth - 32, 320)
+      const cols = Math.max(1, Math.floor(availableWidth / (gridMin + 16)))
       const rows = density === 'compact' ? 2 : 1.5
       count = Math.ceil(cols * rows)
     }
@@ -182,6 +200,7 @@ class UIManager {
     skeletonGrid.hidden = false
     $('#file-grid').hidden = true
     $('#empty-state').hidden = true
+    this.hideErrorState()
   }
 
   hideSkeleton() {
@@ -192,19 +211,40 @@ class UIManager {
   showEmptyState() {
     $('#empty-state').hidden = false
     $('#file-grid').hidden = true
+    this.hideErrorState()
   }
 
   hideEmptyState() {
     $('#empty-state').hidden = true
   }
 
+  /** @param {string} message */
+  showErrorState(message) {
+    const state = $('#error-state')
+    if (!state) return
+    const messageEl = $('#error-state-message')
+    if (messageEl) messageEl.textContent = message
+    state.hidden = false
+    $('#file-grid').hidden = true
+    $('#empty-state').hidden = true
+  }
+
+  hideErrorState() {
+    const state = $('#error-state')
+    if (state) state.hidden = true
+  }
+
+  /** @type {HTMLElement | null} */
+  #contextMenuReturnFocus = null
+
   /** @param {number} x @param {number} y @param {string} key @param {boolean} isFolder @param {{size?: number, mod?: number}} [meta] */
   showContextMenu(x, y, key, isFolder, meta = {}) {
     const menu = $('#context-menu')
+    this.#contextMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     menu.dataset.key = key
     menu.dataset.isFolder = String(isFolder)
-    if (meta.size !== undefined) menu.dataset.size = String(meta.size)
-    if (meta.mod !== undefined) menu.dataset.mod = String(meta.mod)
+    menu.dataset.size = String(meta.size ?? 0)
+    menu.dataset.mod = String(meta.mod ?? 0)
 
     const previewBtn = $('[data-action="preview"]', menu)
     const downloadBtn = $('[data-action="download"]', menu)
@@ -230,30 +270,69 @@ class UIManager {
     editContentTypeBtn.hidden = isFolder
     fileSep.hidden = isFolder
 
+    const viewportWidth = window.innerWidth
+    const viewportHeight = window.innerHeight
+    const submenu = $('.context-submenu', menu)
+    const trigger = $('.has-submenu', menu)
+    if (trigger) {
+      trigger.classList.remove('open')
+      trigger.setAttribute('aria-expanded', 'false')
+      trigger.tabIndex = 0
+      trigger.setAttribute('aria-haspopup', 'true')
+      trigger.onclick = (/** @type {MouseEvent} */ event) => {
+        if (/** @type {HTMLElement} */ (event.target).closest('.context-submenu')) return
+        event.stopPropagation()
+        const open = !trigger.classList.contains('open')
+        trigger.classList.toggle('open', open)
+        trigger.setAttribute('aria-expanded', String(open))
+        if (open && submenu) {
+          const rect = menu.getBoundingClientRect()
+          submenu.classList.toggle('flip-left', rect.right + 180 > viewportWidth)
+        }
+      }
+      trigger.onkeydown = (/** @type {KeyboardEvent} */ event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (trigger instanceof HTMLElement) trigger.click()
+        }
+      }
+    }
+
+    if (menu.matches(':popover-open')) menu.hidePopover()
     menu.style.left = x + 'px'
     menu.style.top = y + 'px'
     menu.showPopover()
 
     const rect = menu.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    if (rect.right > vw) menu.style.left = vw - rect.width - 8 + 'px'
-    if (rect.bottom > vh) menu.style.top = vh - rect.height - 8 + 'px'
+    let left = Math.min(x, viewportWidth - rect.width - 8)
+    let top = Math.min(y, viewportHeight - rect.height - 8)
+    left = Math.max(8, left)
+    top = Math.max(8, top)
+    menu.style.left = left + 'px'
+    menu.style.top = top + 'px'
 
-    const submenu = $('.context-submenu', menu)
     if (submenu) {
-      submenu.classList.toggle('flip-left', rect.right + 160 > vw)
+      submenu.classList.toggle('flip-left', rect.right + 160 > viewportWidth)
     }
+
+    const firstItem = [...menu.querySelectorAll(':scope > .context-menu-item')].find(
+      (el) => !(/** @type {HTMLElement} */ (el).hidden),
+    )
+    if (firstItem instanceof HTMLElement) firstItem.focus({ preventScroll: true })
   }
 
-  /** @param {boolean} [instant=false] Skip animation for instant close */
-  hideContextMenu(instant = false) {
+  /** @param {boolean} [instant=false] Skip animation for instant close @param {boolean} [restoreFocus=false] */
+  hideContextMenu(instant = false, restoreFocus = false) {
     const menu = $('#context-menu')
     try {
       if (instant) {
         menu.classList.add('instant')
         menu.offsetHeight
       }
+      const trigger = $('.has-submenu', menu)
+      trigger?.classList.remove('open')
+      trigger?.setAttribute('aria-expanded', 'false')
       menu.hidePopover()
       if (instant) {
         setTimeout(() => menu.classList.remove('instant'), 0)
@@ -261,6 +340,10 @@ class UIManager {
     } catch {
       /* already hidden */
     }
+    if (restoreFocus && this.#contextMenuReturnFocus?.isConnected) {
+      this.#contextMenuReturnFocus.focus({ preventScroll: true })
+    }
+    this.#contextMenuReturnFocus = null
   }
 
   /**
@@ -271,123 +354,129 @@ class UIManager {
    * @returns {Promise<string | null>}
    */
   prompt(title, label, defaultValue = '', { validate, hint, preview } = {}) {
-    return new Promise((resolve) => {
-      const dialog = /** @type {HTMLDialogElement} */ ($('#prompt-dialog'))
-      const form = $('#prompt-form')
-      const input = /** @type {HTMLInputElement} */ ($('#prompt-input'))
-      const errorEl = $('#prompt-error')
-      const hintEl = $('#prompt-hint')
-      const previewEl = $('#prompt-preview')
-      $('#prompt-title').textContent = title
-      $('#prompt-label').textContent = label
-      input.value = defaultValue
-      errorEl.textContent = ''
-      errorEl.hidden = true
-      hintEl.textContent = hint ?? ''
-      hintEl.hidden = !hint
+    return this.#enqueueModal(
+      () =>
+        new Promise((resolve) => {
+          const dialog = /** @type {HTMLDialogElement} */ ($('#prompt-dialog'))
+          const form = $('#prompt-form')
+          const input = /** @type {HTMLInputElement} */ ($('#prompt-input'))
+          const errorEl = $('#prompt-error')
+          const hintEl = $('#prompt-hint')
+          const previewEl = $('#prompt-preview')
+          $('#prompt-title').textContent = title
+          $('#prompt-label').textContent = label
+          input.value = defaultValue
+          errorEl.textContent = ''
+          errorEl.hidden = true
+          hintEl.textContent = hint ?? ''
+          hintEl.hidden = !hint
 
-      const updatePreview = () => {
-        if (!preview) {
-          previewEl.hidden = true
-          return
-        }
-        previewEl.textContent = preview(input.value)
-        previewEl.hidden = false
-      }
-      updatePreview()
+          const updatePreview = () => {
+            if (!preview) {
+              previewEl.hidden = true
+              return
+            }
+            previewEl.textContent = preview(input.value)
+            previewEl.hidden = false
+          }
+          updatePreview()
 
-      /** @type {string | null} */
-      let result = null
+          /** @type {string | null} */
+          let result = null
 
-      /** @returns {boolean} */
-      const checkValid = () => {
-        if (!validate) return true
-        const err = validate(input.value)
-        errorEl.textContent = err ?? ''
-        errorEl.hidden = !err
-        return !err
-      }
+          /** @returns {boolean} */
+          const checkValid = () => {
+            if (!validate) return true
+            const err = validate(input.value)
+            errorEl.textContent = err ?? ''
+            errorEl.hidden = !err
+            return !err
+          }
 
-      const onInput = () => {
-        checkValid()
-        updatePreview()
-      }
+          const onInput = () => {
+            checkValid()
+            updatePreview()
+          }
 
-      /** @param {Event} e */
-      const onSubmit = (e) => {
-        e.preventDefault()
-        if (!checkValid()) {
+          /** @param {Event} e */
+          const onSubmit = (e) => {
+            e.preventDefault()
+            if (!checkValid()) {
+              input.focus()
+              return
+            }
+            result = input.value.trim() || null
+            dialog.close()
+          }
+
+          const onCancel = () => dialog.close()
+
+          /** @param {Event} e */
+          const onBackdropClick = (e) => {
+            if (e.target === dialog) dialog.close()
+          }
+
+          const onClose = () => {
+            form.removeEventListener('submit', onSubmit)
+            input.removeEventListener('input', onInput)
+            $('#prompt-cancel').removeEventListener('click', onCancel)
+            dialog.removeEventListener('click', onBackdropClick)
+            previewEl.hidden = true
+            resolve(result)
+          }
+
+          form.addEventListener('submit', onSubmit)
+          input.addEventListener('input', onInput)
+          $('#prompt-cancel').addEventListener('click', onCancel)
+          dialog.addEventListener('click', onBackdropClick)
+          dialog.addEventListener('close', onClose, { once: true })
+          dialog.showModal()
           input.focus()
-          return
-        }
-        result = input.value.trim() || null
-        dialog.close()
-      }
-
-      const onCancel = () => dialog.close()
-
-      /** @param {Event} e */
-      const onBackdropClick = (e) => {
-        if (e.target === dialog) dialog.close()
-      }
-
-      const onClose = () => {
-        form.removeEventListener('submit', onSubmit)
-        input.removeEventListener('input', onInput)
-        $('#prompt-cancel').removeEventListener('click', onCancel)
-        dialog.removeEventListener('click', onBackdropClick)
-        previewEl.hidden = true
-        resolve(result)
-      }
-
-      form.addEventListener('submit', onSubmit)
-      input.addEventListener('input', onInput)
-      $('#prompt-cancel').addEventListener('click', onCancel)
-      dialog.addEventListener('click', onBackdropClick)
-      dialog.addEventListener('close', onClose, { once: true })
-      dialog.showModal()
-      input.focus()
-      input.select()
-    })
+          input.select()
+        }),
+    )
   }
 
   /** @param {string} title @param {string} message @returns {Promise<boolean>} */
   confirm(title, message) {
-    return new Promise((resolve) => {
-      const dialog = /** @type {HTMLDialogElement} */ ($('#confirm-dialog'))
-      const form = $('#confirm-form')
-      $('#confirm-title').textContent = title
-      $('#confirm-message').textContent = message
+    return this.#enqueueModal(
+      () =>
+        new Promise((resolve) => {
+          const dialog = /** @type {HTMLDialogElement} */ ($('#confirm-dialog'))
+          const form = $('#confirm-form')
+          $('#confirm-title').textContent = title
+          $('#confirm-message').textContent = message
 
-      let result = false
+          let result = false
 
-      /** @param {Event} e */
-      const onSubmit = (e) => {
-        e.preventDefault()
-        result = true
-        dialog.close()
-      }
+          /** @param {Event} e */
+          const onSubmit = (e) => {
+            e.preventDefault()
+            result = true
+            dialog.close()
+          }
 
-      const onCancel = () => dialog.close()
+          const onCancel = () => dialog.close()
 
-      /** @param {Event} e */
-      const onBackdropClick = (e) => {
-        if (e.target === dialog) dialog.close()
-      }
+          /** @param {Event} e */
+          const onBackdropClick = (e) => {
+            if (e.target === dialog) dialog.close()
+          }
 
-      const onClose = () => {
-        form.removeEventListener('submit', onSubmit)
-        $('#confirm-cancel').removeEventListener('click', onCancel)
-        dialog.removeEventListener('click', onBackdropClick)
-        resolve(result)
-      }
+          const onClose = () => {
+            form.removeEventListener('submit', onSubmit)
+            $('#confirm-cancel').removeEventListener('click', onCancel)
+            dialog.removeEventListener('click', onBackdropClick)
+            resolve(result)
+          }
 
-      form.addEventListener('submit', onSubmit)
-      $('#confirm-cancel').addEventListener('click', onCancel)
-      dialog.addEventListener('click', onBackdropClick)
-      dialog.addEventListener('close', onClose, { once: true })
-      dialog.showModal()
-    })
+          form.addEventListener('submit', onSubmit)
+          $('#confirm-cancel').addEventListener('click', onCancel)
+          dialog.addEventListener('click', onBackdropClick)
+          dialog.addEventListener('close', onClose, { once: true })
+          dialog.showModal()
+        }),
+    )
   }
 
   /**
@@ -397,84 +486,77 @@ class UIManager {
    * @returns {Promise<'overwrite' | 'skip' | 'overwrite-all' | 'skip-all'>}
    */
   confirmOverwrite(name, showApplyAll = false) {
-    return new Promise((resolve) => {
-      const dialog = /** @type {HTMLDialogElement} */ ($('#overwrite-dialog'))
-      $('#overwrite-title').textContent = t('overwriteTitle')
-      $('#overwrite-message').textContent = t('overwriteMsg', { name })
-      $('#overwrite-skip').textContent = t('overwriteSkip')
-      $('#overwrite-skip-all').textContent = t('overwriteSkipAll')
-      $('#overwrite-ok').textContent = t('overwriteConfirm')
-      $('#overwrite-ok-all').textContent = t('overwriteAll')
-      $('#overwrite-skip-all').hidden = !showApplyAll
-      $('#overwrite-ok-all').hidden = !showApplyAll
+    return this.#enqueueModal(
+      () =>
+        new Promise((resolve) => {
+          const dialog = /** @type {HTMLDialogElement} */ ($('#overwrite-dialog'))
+          $('#overwrite-title').textContent = t('overwriteTitle')
+          $('#overwrite-message').textContent = t('overwriteMsg', { name })
+          $('#overwrite-skip').textContent = t('overwriteSkip')
+          $('#overwrite-skip-all').textContent = t('overwriteSkipAll')
+          $('#overwrite-ok').textContent = t('overwriteConfirm')
+          $('#overwrite-ok-all').textContent = t('overwriteAll')
+          $('#overwrite-skip-all').hidden = !showApplyAll
+          $('#overwrite-ok-all').hidden = !showApplyAll
 
-      /** @type {'overwrite' | 'skip' | 'overwrite-all' | 'skip-all'} */
-      let result = 'skip'
+          /** @type {'overwrite' | 'skip' | 'overwrite-all' | 'skip-all'} */
+          let result = 'skip'
 
-      const onSkip = () => {
-        result = 'skip'
-        dialog.close()
-      }
-      const onSkipAll = () => {
-        result = 'skip-all'
-        dialog.close()
-      }
-      const onOverwrite = () => {
-        result = 'overwrite'
-        dialog.close()
-      }
-      const onOverwriteAll = () => {
-        result = 'overwrite-all'
-        dialog.close()
-      }
+          const onSkip = () => {
+            result = 'skip'
+            dialog.close()
+          }
+          const onSkipAll = () => {
+            result = 'skip-all'
+            dialog.close()
+          }
+          const onOverwrite = () => {
+            result = 'overwrite'
+            dialog.close()
+          }
+          const onOverwriteAll = () => {
+            result = 'overwrite-all'
+            dialog.close()
+          }
 
-      /** @param {Event} e */
-      const onBackdropClick = (e) => {
-        if (e.target === dialog) dialog.close()
-      }
+          /** @param {Event} e */
+          const onBackdropClick = (e) => {
+            if (e.target === dialog) dialog.close()
+          }
 
-      const onClose = () => {
-        $('#overwrite-skip').removeEventListener('click', onSkip)
-        $('#overwrite-skip-all').removeEventListener('click', onSkipAll)
-        $('#overwrite-ok').removeEventListener('click', onOverwrite)
-        $('#overwrite-ok-all').removeEventListener('click', onOverwriteAll)
-        dialog.removeEventListener('click', onBackdropClick)
-        resolve(result)
-      }
+          const onClose = () => {
+            $('#overwrite-skip').removeEventListener('click', onSkip)
+            $('#overwrite-skip-all').removeEventListener('click', onSkipAll)
+            $('#overwrite-ok').removeEventListener('click', onOverwrite)
+            $('#overwrite-ok-all').removeEventListener('click', onOverwriteAll)
+            dialog.removeEventListener('click', onBackdropClick)
+            resolve(result)
+          }
 
-      $('#overwrite-skip').addEventListener('click', onSkip)
-      $('#overwrite-skip-all').addEventListener('click', onSkipAll)
-      $('#overwrite-ok').addEventListener('click', onOverwrite)
-      $('#overwrite-ok-all').addEventListener('click', onOverwriteAll)
-      dialog.addEventListener('click', onBackdropClick)
-      dialog.addEventListener('close', onClose, { once: true })
-      dialog.showModal()
-    })
+          $('#overwrite-skip').addEventListener('click', onSkip)
+          $('#overwrite-skip-all').addEventListener('click', onSkipAll)
+          $('#overwrite-ok').addEventListener('click', onOverwrite)
+          $('#overwrite-ok-all').addEventListener('click', onOverwriteAll)
+          dialog.addEventListener('click', onBackdropClick)
+          dialog.addEventListener('close', onClose, { once: true })
+          dialog.showModal()
+        }),
+    )
   }
 
   /** @param {string} shareUrl */
-  async showShareDialog(shareUrl) {
+  showShareDialog(shareUrl) {
+    return this.#enqueueModal(() => this.#showShareDialog(shareUrl))
+  }
+
+  /** @param {string} shareUrl */
+  async #showShareDialog(shareUrl) {
     const dialog = /** @type {HTMLDialogElement} */ ($('#share-dialog'))
     const urlInput = /** @type {HTMLInputElement} */ ($('#share-url-input'))
     const qrCanvas = /** @type {HTMLCanvasElement} */ ($('#share-qr-canvas'))
 
     urlInput.value = shareUrl
-
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
-
-    try {
-      await QRCode.toCanvas(qrCanvas, shareUrl, {
-        width: 168,
-        margin: 0,
-        color: {
-          dark: isDark ? '#FFFFFF' : '#000000',
-          light: isDark ? '#0a0a0a' : '#ffffff',
-        },
-        errorCorrectionLevel: 'M',
-      })
-    } catch (err) {
-      console.error('Failed to generate QR code:', err)
-    }
+    await this.#renderQrCode(qrCanvas, shareUrl)
 
     const onCopy = async () => {
       try {
@@ -507,7 +589,12 @@ class UIManager {
   }
 
   /** @param {string} fileUrl @param {string} fileName */
-  async showFileQrDialog(fileUrl, fileName) {
+  showFileQrDialog(fileUrl, fileName) {
+    return this.#enqueueModal(() => this.#showFileQrDialog(fileUrl, fileName))
+  }
+
+  /** @param {string} fileUrl @param {string} fileName */
+  async #showFileQrDialog(fileUrl, fileName) {
     const dialog = /** @type {HTMLDialogElement} */ ($('#file-qr-dialog'))
     const urlInput = /** @type {HTMLInputElement} */ ($('#file-qr-url'))
     const qrCanvas = /** @type {HTMLCanvasElement} */ ($('#file-qr-canvas'))
@@ -516,22 +603,7 @@ class UIManager {
 
     urlInput.value = fileUrl
     nameEl.textContent = fileName
-
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
-
-    try {
-      await QRCode.toCanvas(qrCanvas, fileUrl, {
-        width: 168,
-        margin: 0,
-        color: {
-          dark: isDark ? '#FFFFFF' : '#000000',
-          light: isDark ? '#0a0a0a' : '#ffffff',
-        },
-        errorCorrectionLevel: 'M',
-      })
-    } catch (err) {
-      console.error('Failed to generate QR code:', err)
-    }
+    await this.#renderQrCode(qrCanvas, fileUrl)
 
     const onCopy = async () => {
       try {
@@ -564,6 +636,31 @@ class UIManager {
   }
 
   /**
+   * Lazily load the QR library only when a QR dialog is actually opened.
+   * @param {HTMLCanvasElement} canvas
+   * @param {string} text
+   */
+  async #renderQrCode(canvas, text) {
+    const context = canvas.getContext('2d')
+    context?.clearRect(0, 0, canvas.width, canvas.height)
+    try {
+      const { default: QRCode } = await import('qrcode')
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
+      await QRCode.toCanvas(canvas, text, {
+        width: 168,
+        margin: 0,
+        color: {
+          dark: isDark ? '#FFFFFF' : '#000000',
+          light: isDark ? '#0a0a0a' : '#ffffff',
+        },
+        errorCorrectionLevel: 'M',
+      })
+    } catch (err) {
+      console.error('Failed to generate QR code:', err)
+    }
+  }
+
+  /**
    * Choose how to apply a template path when current directory isn't root.
    * @param {string} currentPrefix
    * @param {string} processedName
@@ -571,68 +668,71 @@ class UIManager {
    * @returns {Promise<'template'|'prefix-template'|'prefix-basename'|null>}
    */
   chooseFilenameTemplatePath(currentPrefix, processedName, template) {
-    return new Promise((resolve) => {
-      const dialog = /** @type {HTMLDialogElement} */ ($('#filename-path-dialog'))
-      const form = $('#filename-path-form')
-      const optionTemplate = $('#filename-path-option-template')
-      const optionPrefixTemplate = $('#filename-path-option-prefix-template')
-      const optionPrefixBasename = $('#filename-path-option-prefix-basename')
-      const choicePrefixTemplate = /** @type {HTMLInputElement} */ ($('#filename-path-choice-prefix-template'))
+    return this.#enqueueModal(
+      () =>
+        new Promise((resolve) => {
+          const dialog = /** @type {HTMLDialogElement} */ ($('#filename-path-dialog'))
+          const form = $('#filename-path-form')
+          const optionTemplate = $('#filename-path-option-template')
+          const optionPrefixTemplate = $('#filename-path-option-prefix-template')
+          const optionPrefixBasename = $('#filename-path-option-prefix-basename')
+          const choicePrefixTemplate = /** @type {HTMLInputElement} */ ($('#filename-path-choice-prefix-template'))
 
-      /** @param {string} str */
-      const trimSlashes = (str) => str.replace(/^\/+|\/+$/g, '')
-      const prefixClean = trimSlashes(currentPrefix)
-      const nameClean = processedName.replace(/^\/+/, '')
-      const baseName = extractFileName(processedName).replace(/^\/+/, '')
-      const prefixLabel = prefixClean ? `/${prefixClean}` : '/'
+          /** @param {string} str */
+          const trimSlashes = (str) => str.replace(/^\/+|\/+$/g, '')
+          const prefixClean = trimSlashes(currentPrefix)
+          const nameClean = processedName.replace(/^\/+/, '')
+          const baseName = extractFileName(processedName).replace(/^\/+/, '')
+          const prefixLabel = prefixClean ? `/${prefixClean}` : '/'
 
-      const templatePath = '/' + nameClean
-      const prefixTemplatePath = prefixClean ? `/${prefixClean}/${nameClean}` : `/${nameClean}`
-      const prefixBasenamePath = prefixClean ? `/${prefixClean}/${baseName}` : `/${baseName}`
+          const templatePath = '/' + nameClean
+          const prefixTemplatePath = prefixClean ? `/${prefixClean}/${nameClean}` : `/${nameClean}`
+          const prefixBasenamePath = prefixClean ? `/${prefixClean}/${baseName}` : `/${baseName}`
 
-      $('#filename-path-title').textContent = t('filenameTplPathTitle')
-      $('#filename-path-desc').textContent = t('filenameTplPathDescWithTpl', {
-        prefix: prefixLabel,
-        template: template || '-',
-      })
-      optionTemplate.textContent = templatePath
-      optionPrefixTemplate.textContent = prefixTemplatePath
-      optionPrefixBasename.textContent = prefixBasenamePath
+          $('#filename-path-title').textContent = t('filenameTplPathTitle')
+          $('#filename-path-desc').textContent = t('filenameTplPathDescWithTpl', {
+            prefix: prefixLabel,
+            template: template || '-',
+          })
+          optionTemplate.textContent = templatePath
+          optionPrefixTemplate.textContent = prefixTemplatePath
+          optionPrefixBasename.textContent = prefixBasenamePath
 
-      // Default choice: current directory + template path
-      choicePrefixTemplate.checked = true
+          // Default choice: current directory + template path
+          choicePrefixTemplate.checked = true
 
-      /** @type {'template'|'prefix-template'|'prefix-basename'|null} */
-      let result = null
+          /** @type {'template'|'prefix-template'|'prefix-basename'|null} */
+          let result = null
 
-      /** @param {Event} e */
-      const onSubmit = (e) => {
-        e.preventDefault()
-        const selected = dialog.querySelector('input[name=\"filenamePathChoice\"]:checked')
-        result = /** @type {any} */ (selected)?.value || 'prefix-template'
-        dialog.close()
-      }
+          /** @param {Event} e */
+          const onSubmit = (e) => {
+            e.preventDefault()
+            const selected = dialog.querySelector('input[name=\"filenamePathChoice\"]:checked')
+            result = /** @type {any} */ (selected)?.value || 'prefix-template'
+            dialog.close()
+          }
 
-      const onCancel = () => dialog.close()
+          const onCancel = () => dialog.close()
 
-      /** @param {Event} e */
-      const onBackdropClick = (e) => {
-        if (e.target === dialog) dialog.close()
-      }
+          /** @param {Event} e */
+          const onBackdropClick = (e) => {
+            if (e.target === dialog) dialog.close()
+          }
 
-      const onClose = () => {
-        form.removeEventListener('submit', onSubmit)
-        $('#filename-path-cancel').removeEventListener('click', onCancel)
-        dialog.removeEventListener('click', onBackdropClick)
-        resolve(result)
-      }
+          const onClose = () => {
+            form.removeEventListener('submit', onSubmit)
+            $('#filename-path-cancel').removeEventListener('click', onCancel)
+            dialog.removeEventListener('click', onBackdropClick)
+            resolve(result)
+          }
 
-      form.addEventListener('submit', onSubmit)
-      $('#filename-path-cancel').addEventListener('click', onCancel)
-      dialog.addEventListener('click', onBackdropClick)
-      dialog.addEventListener('close', onClose, { once: true })
-      dialog.showModal()
-    })
+          form.addEventListener('submit', onSubmit)
+          $('#filename-path-cancel').addEventListener('click', onCancel)
+          dialog.addEventListener('click', onBackdropClick)
+          dialog.addEventListener('close', onClose, { once: true })
+          dialog.showModal()
+        }),
+    )
   }
 
   initTooltip() {
@@ -729,6 +829,18 @@ class UIManager {
 
     document.addEventListener('pointerdown', hide)
     document.addEventListener('scroll', hide, true)
+  }
+
+  /** Provide accessible names for icon-only controls from their tooltip text. */
+  syncTooltipLabels() {
+    document.querySelectorAll('[data-tooltip]').forEach((el) => {
+      if (!(el instanceof HTMLElement)) return
+      const text = el.getAttribute('data-tooltip')
+      if (!text) return
+      if (el.hasAttribute('aria-label') && el.dataset.autoTooltipAria !== 'true') return
+      el.dataset.autoTooltipAria = 'true'
+      el.setAttribute('aria-label', text)
+    })
   }
 }
 

@@ -17,7 +17,7 @@ import { UploadManager } from './upload-manager.js'
 import { R2Client } from './r2-client.js'
 import { UIManager } from './ui-manager.js'
 import { getCurrentLang, setLang, t } from './i18n.js'
-import { $, getErrorMessage } from './utils.js'
+import { $, getErrorText } from './utils.js'
 import dayjs from 'dayjs'
 import { filesize } from 'filesize'
 
@@ -38,10 +38,11 @@ class App {
   #preview = null
   /** @type {FileOperations | null} */
   #ops = null
-  #appEventsBound = false
   #batchMode = false
   /** @type {((e: TransitionEvent) => void) | null} */
   #onBarTransitionEnd = null
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  #barTransitionTimer
 
   constructor() {
     this.#config = new ConfigManager()
@@ -52,11 +53,13 @@ class App {
     this.#ui.initTooltip()
 
     const urlParams = new URLSearchParams(window.location.search)
-    const configParam = urlParams.get('config')
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const configParam = urlParams.get('config') ?? hashParams.get('config')
     if (configParam) {
       if (this.#config.loadFromBase64(configParam)) {
         const cleanUrl = new URL(window.location.href)
         cleanUrl.searchParams.delete('config')
+        cleanUrl.hash = ''
         window.history.replaceState({}, '', cleanUrl.toString())
         const lang = localStorage.getItem(LANG_KEY)
         if (lang) setLang(/** @type {Lang} */ (lang))
@@ -81,6 +84,8 @@ class App {
   }
 
   #applyI18nToHTML() {
+    const htmlLangs = { zh: 'zh-CN', zh_TW: 'zh-TW', en: 'en', ja: 'ja' }
+    document.documentElement.lang = htmlLangs[getCurrentLang()] ?? 'en'
     document.title = t('appTitle')
     $('.topbar-title').textContent = t('appTitle')
 
@@ -223,7 +228,8 @@ class App {
     $('#dropzone-text').textContent = t('dropToUpload')
 
     $('#empty-state p').textContent = t('emptyFolder')
-    $('#empty-upload-btn').lastChild.textContent = ' ' + t('uploadFiles')
+    $('#empty-upload-text').textContent = t('uploadFiles')
+    $('#error-retry-text').textContent = t('retry')
     $('#empty-upload-hint').textContent = t('uploadHint', {
       size: filesize(MAX_UPLOAD_SIZE, { standard: 'iec' }),
     })
@@ -294,40 +300,72 @@ class App {
     $('#batch-copy-text').textContent = t('copy')
     $('#batch-delete-text').textContent = t('delete')
     $('#batch-toggle-text').textContent = t(this.#batchMode ? 'exitBatchMode' : 'batchMode')
+    $('#batch-move-btn').setAttribute('aria-label', t('move'))
+    $('#batch-copy-btn').setAttribute('aria-label', t('copy'))
+    $('#batch-delete-btn').setAttribute('aria-label', t('delete'))
+    $('#batch-cancel-btn').setAttribute('aria-label', t('cancel'))
+    $('.view-toggle').setAttribute('aria-label', t('viewSwitch'))
+    $('.sort-toggle').setAttribute('aria-label', t('sort'))
+    $('.sort-order-toggle').setAttribute('aria-label', t('sortOrderSwitch'))
 
     this.#ui.initTooltip()
+    this.#ui.syncTooltipLabels()
+    this.#explorer?.rerender()
+  }
+
+  #createManagers() {
+    this.#explorer = new FileExplorer(this.#r2, this.#ui)
+    this.#upload = new UploadManager(this.#r2, this.#ui, this.#explorer, this.#config)
+    this.#preview = new FilePreview(this.#r2, this.#ui)
+    this.#ops = new FileOperations(this.#r2, this.#ui, this.#explorer)
+
+    this.#explorer.setOnSelectionChange((count) => {
+      if (!this.#batchMode) return
+      $('#batch-count').textContent = t('batchSelected', { count })
+      this.#updateSelectAllBtn()
+    })
+    this.#explorer.setOnAuthError((err) => this.#handleAuthFailure(err))
+
+    this.#restoreViewPrefs()
+    this.#upload.initDragDrop()
+    this.#bindAppEvents()
   }
 
   async #connectAndLoad() {
+    if (!this.#config.isValid()) {
+      this.#showHero()
+      return
+    }
+    if (!this.#explorer) this.#createManagers()
     try {
       this.#r2.init(this.#config)
-      this.#explorer = new FileExplorer(this.#r2, this.#ui)
-      this.#upload = new UploadManager(this.#r2, this.#ui, this.#explorer, this.#config)
-      this.#preview = new FilePreview(this.#r2, this.#ui)
-      this.#ops = new FileOperations(this.#r2, this.#ui, this.#explorer)
+    } catch (/** @type {any} */ err) {
+      this.#handleAuthFailure(err)
+      return
+    }
 
-      this.#hideHero()
-      $('#app').hidden = false
-      this.#restoreViewPrefs()
-      this.#explorer.setOnSelectionChange((count) => {
-        if (!this.#batchMode) return
-        $('#batch-count').textContent = t('batchSelected', { count })
-        this.#updateSelectAllBtn()
-      })
-      if (!this.#appEventsBound) {
-        this.#upload.initDragDrop()
-        this.#bindAppEvents()
-        this.#appEventsBound = true
-      }
+    this.#hideHero()
+    $('#app').hidden = false
+    try {
       await this.#explorer.navigate('')
     } catch (/** @type {any} */ err) {
-      if (err.message === 'AUTH_FAILED') {
-        this.#config.clear()
-        /** @type {HTMLElement} */
-        $('#app').hidden = true
-        this.#showHero()
-      }
+      console.error(err)
+      this.#ui.toast(getErrorText(err), 'error')
     }
+  }
+
+  /** @param {unknown} [err] */
+  #handleAuthFailure(err) {
+    const hadConfig = this.#config.isValid()
+    this.#config.clear()
+    this.#exitBatchMode()
+    this.#explorer?.reset()
+    $('#upload-panel').hidden = true
+    const previewDialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
+    if (previewDialog.open) previewDialog.close()
+    $('#app').hidden = true
+    this.#showHero()
+    if (hadConfig) this.#ui.toast(err ? getErrorText(err) : t('authFailed'), 'error')
   }
 
   #restoreViewPrefs() {
@@ -349,6 +387,10 @@ class App {
     btn.setAttribute('aria-pressed', 'true')
     $('#batch-toggle-text').textContent = t('exitBatchMode')
     const bar = /** @type {HTMLElement} */ ($('#batch-action-bar'))
+    if (this.#barTransitionTimer !== undefined) {
+      clearTimeout(this.#barTransitionTimer)
+      this.#barTransitionTimer = undefined
+    }
     if (this.#onBarTransitionEnd) {
       bar.removeEventListener('transitionend', this.#onBarTransitionEnd)
       this.#onBarTransitionEnd = null
@@ -360,9 +402,9 @@ class App {
   }
 
   #exitBatchMode() {
+    if (!this.#batchMode) return
     this.#batchMode = false
-    const explorer = /** @type {FileExplorer} */ (this.#explorer)
-    explorer.clearSelection()
+    this.#explorer?.clearSelection()
     const app = /** @type {HTMLElement} */ ($('#app'))
     app.classList.remove('batch-mode')
     const btn = /** @type {HTMLElement} */ ($('#batch-toggle-btn'))
@@ -370,14 +412,28 @@ class App {
     $('#batch-toggle-text').textContent = t('batchMode')
     const bar = /** @type {HTMLElement} */ ($('#batch-action-bar'))
     bar.classList.add('hiding')
+    const finish = () => {
+      if (this.#barTransitionTimer !== undefined) {
+        clearTimeout(this.#barTransitionTimer)
+        this.#barTransitionTimer = undefined
+      }
+      if (this.#onBarTransitionEnd) {
+        bar.removeEventListener('transitionend', this.#onBarTransitionEnd)
+        this.#onBarTransitionEnd = null
+      }
+      if (!this.#batchMode) {
+        bar.hidden = true
+        bar.classList.remove('hiding')
+      }
+    }
     this.#onBarTransitionEnd = (/** @type {TransitionEvent} */ e) => {
-      if (e.propertyName !== 'opacity') return
-      bar.removeEventListener('transitionend', this.#onBarTransitionEnd)
-      this.#onBarTransitionEnd = null
-      bar.hidden = true
-      bar.classList.remove('hiding')
+      if (e.target !== bar || e.propertyName !== 'opacity') return
+      finish()
     }
     bar.addEventListener('transitionend', this.#onBarTransitionEnd)
+    // Fallback for reduced-motion / animation-disabled environments where
+    // transitionend never fires.
+    this.#barTransitionTimer = setTimeout(finish, 350)
   }
 
   #updateSelectAllBtn() {
@@ -443,15 +499,29 @@ class App {
    */
   #showConfigDialog(defaultTab = 'preferences') {
     const dialog = /** @type {HTMLDialogElement} */ ($('#config-dialog'))
+    if (dialog.open) return
 
     const tabButtons = /** @type {NodeListOf<HTMLButtonElement>} */ (dialog.querySelectorAll('.config-tab-btn'))
     const tabPanels = /** @type {NodeListOf<HTMLElement>} */ (dialog.querySelectorAll('.config-tab-panel'))
+    const tabList = /** @type {HTMLElement} */ (dialog.querySelector('.config-tabs'))
+
+    tabButtons.forEach((btn) => {
+      const tabId = btn.dataset.tab || ''
+      btn.id = `config-tab-${tabId}`
+      btn.setAttribute('aria-controls', `config-panel-${tabId}`)
+    })
+    tabPanels.forEach((panel) => {
+      const tabId = panel.dataset.panel || ''
+      panel.id = `config-panel-${tabId}`
+      panel.setAttribute('aria-labelledby', `config-tab-${tabId}`)
+    })
 
     /** @param {string} tabId */
     const switchTab = (tabId) => {
       tabButtons.forEach((btn) => {
         const isActive = btn.dataset.tab === tabId
         btn.setAttribute('aria-selected', String(isActive))
+        btn.tabIndex = isActive ? 0 : -1
       })
       tabPanels.forEach((panel) => {
         panel.hidden = panel.dataset.panel !== tabId
@@ -459,11 +529,27 @@ class App {
     }
 
     tabButtons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tabId = btn.dataset.tab
-        if (tabId) switchTab(tabId)
-      })
+      btn.onclick = () => {
+        if (btn.dataset.tab) switchTab(btn.dataset.tab)
+      }
     })
+
+    tabList.onkeydown = (/** @type {KeyboardEvent} */ event) => {
+      const key = event.key
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return
+      const buttons = [...tabButtons]
+      const currentIndex = buttons.findIndex((btn) => btn.getAttribute('aria-selected') === 'true')
+      let nextIndex = currentIndex
+      if (key === 'ArrowRight') nextIndex = (currentIndex + 1) % buttons.length
+      else if (key === 'ArrowLeft') nextIndex = (currentIndex - 1 + buttons.length) % buttons.length
+      else if (key === 'Home') nextIndex = 0
+      else if (key === 'End') nextIndex = buttons.length - 1
+      const next = buttons[nextIndex]
+      if (!next?.dataset.tab) return
+      event.preventDefault()
+      switchTab(next.dataset.tab)
+      next.focus()
+    }
 
     switchTab(defaultTab)
 
@@ -485,6 +571,9 @@ class App {
     const compressLevelInput = /** @type {HTMLSelectElement} */ ($('#cfg-compress-level'))
     const tinifyKeyInput = /** @type {HTMLInputElement} */ ($('#cfg-tinify-key'))
     const uploadConcurrencyInput = /** @type {HTMLSelectElement} */ ($('#cfg-upload-concurrency'))
+    const r2Form = /** @type {HTMLFormElement | null} */ (
+      dialog.querySelector('form.config-tab-panel[data-panel="r2"]')
+    )
 
     const currentTheme = localStorage.getItem(THEME_KEY) || 'auto'
     const savedLang = getCurrentLang()
@@ -494,13 +583,13 @@ class App {
     if (languageInput) languageInput.value = savedLang
     if (densityInput) densityInput.value = currentDensityValue
 
-    if (cfg.accountId) accountInput.value = cfg.accountId
-    if (cfg.accessKeyId) accessInput.value = cfg.accessKeyId
-    if (cfg.secretAccessKey) secretInput.value = cfg.secretAccessKey
-    if (cfg.bucket) bucketInput.value = cfg.bucket
-    if (cfg.filenameTpl) tplInput.value = cfg.filenameTpl
+    accountInput.value = cfg.accountId ?? ''
+    accessInput.value = cfg.accessKeyId ?? ''
+    secretInput.value = cfg.secretAccessKey ?? ''
+    bucketInput.value = cfg.bucket ?? ''
+    tplInput.value = cfg.filenameTpl ?? ''
     if (tplScopeInput) tplScopeInput.value = cfg.filenameTplScope || 'images'
-    if (cfg.customDomain) domainInput.value = cfg.customDomain
+    domainInput.value = cfg.customDomain ?? ''
     if (bucketAccessInput) bucketAccessInput.value = cfg.bucketAccess || 'public'
 
     if (compressModeInput) compressModeInput.value = cfg.compressMode || 'none'
@@ -516,21 +605,18 @@ class App {
 
       cleanupMultipartButton.disabled = true
       cleanupMultipartButton.textContent = t('multipartCleaning')
-      this.#upload?.cancelAllUploads()
+      await this.#upload?.cancelAllUploads()
       try {
         const result = await this.#r2.abortAllMultipartUploads()
         if (result.failed > 0) {
-          this.#ui.toast(
-            t('multipartCleanupPartial', { success: result.succeeded, fail: result.failed }),
-            'error',
-          )
+          this.#ui.toast(t('multipartCleanupPartial', { success: result.succeeded, fail: result.failed }), 'error')
         } else if (result.total === 0) {
           this.#ui.toast(t('multipartCleanupEmpty'), 'info')
         } else {
           this.#ui.toast(t('multipartCleanupSuccess', { count: result.succeeded }), 'success')
         }
       } catch (error) {
-        this.#ui.toast(t(getErrorMessage(/** @type {Error} */ (error)), { msg: String(error) }), 'error')
+        this.#ui.toast(getErrorText(error), 'error')
       } finally {
         cleanupMultipartButton.disabled = false
         cleanupMultipartButton.textContent = t('multipartCleanupButton')
@@ -570,10 +656,58 @@ class App {
     )
 
     $('#config-submit').onclick = async () => {
-      const newTheme = themeInput ? themeInput.value : 'auto'
-      if (newTheme !== currentTheme) {
-        this.#ui.setTheme(newTheme)
+      if (r2Form && !r2Form.checkValidity()) {
+        switchTab('r2')
+        r2Form.reportValidity()
+        return
       }
+
+      // Whitespace-only credentials pass the native `required` check, so trim
+      // and re-check before persisting.
+      const requiredInputs = [accountInput, accessInput, secretInput, bucketInput]
+      for (const input of requiredInputs) input.value = input.value.trim()
+      if (r2Form && !r2Form.checkValidity()) {
+        switchTab('r2')
+        r2Form.reportValidity()
+        return
+      }
+
+      let customDomain = (domainInput?.value ?? '').trim().replace(/\/+$/, '')
+      if (customDomain && !/^https?:\/\//i.test(customDomain)) customDomain = 'https://' + customDomain
+      if (customDomain) {
+        try {
+          const parsed = new URL(customDomain)
+          if (parsed.protocol !== 'https:') throw new Error('invalid protocol')
+        } catch {
+          switchTab('r2')
+          domainInput.focus()
+          this.#ui.toast(t('customDomainInvalid'), 'error')
+          return
+        }
+      }
+
+      const parsedConcurrency = Number(uploadConcurrencyInput ? uploadConcurrencyInput.value : 3)
+      const uploadConcurrency = Number.isFinite(parsedConcurrency)
+        ? Math.min(6, Math.max(1, Math.round(parsedConcurrency)))
+        : 3
+
+      const newConfig = {
+        accountId: accountInput.value.trim(),
+        accessKeyId: accessInput.value.trim(),
+        secretAccessKey: secretInput.value.trim(),
+        bucket: bucketInput.value.trim(),
+        filenameTpl: tplInput ? tplInput.value.trim() : '',
+        filenameTplScope: tplScopeInput ? tplScopeInput.value : 'images',
+        customDomain,
+        bucketAccess: bucketAccessInput ? /** @type {'public' | 'private'} */ (bucketAccessInput.value) : 'public',
+        compressMode: compressModeInput ? compressModeInput.value : 'none',
+        compressLevel: compressLevelInput ? compressLevelInput.value : 'balanced',
+        tinifyKey: tinifyKeyInput ? tinifyKeyInput.value.trim() : '',
+        uploadConcurrency,
+      }
+
+      const newTheme = themeInput ? themeInput.value : 'auto'
+      if (newTheme !== currentTheme) this.#ui.setTheme(newTheme)
 
       const newLang = languageInput ? languageInput.value : 'zh'
       if (newLang !== savedLang) {
@@ -582,27 +716,33 @@ class App {
       }
 
       const newDensity = densityInput ? densityInput.value : 'normal'
-      if (newDensity !== currentDensityValue) {
-        this.#setDensity(newDensity)
-      }
+      if (newDensity !== currentDensityValue) this.#setDensity(newDensity)
 
-      this.#config.save({
-        accountId: accountInput.value.trim(),
-        accessKeyId: accessInput.value.trim(),
-        secretAccessKey: secretInput.value.trim(),
-        bucket: bucketInput.value.trim(),
-        filenameTpl: tplInput ? tplInput.value.trim() : '',
-        filenameTplScope: tplScopeInput ? tplScopeInput.value : 'images',
-        customDomain: domainInput ? domainInput.value.trim().replace(/\/+$/, '') : '',
-        bucketAccess: bucketAccessInput ? /** @type {'public' | 'private'} */ (bucketAccessInput.value) : 'public',
-        compressMode: compressModeInput ? compressModeInput.value : 'none',
-        compressLevel: compressLevelInput ? compressLevelInput.value : 'balanced',
-        tinifyKey: tinifyKeyInput ? tinifyKeyInput.value.trim() : '',
-        uploadConcurrency: uploadConcurrencyInput ? Number(uploadConcurrencyInput.value) : 3,
-      })
+      const oldConfig = this.#config.get()
+      const connectionKeys = ['accountId', 'accessKeyId', 'secretAccessKey', 'bucket', 'customDomain', 'bucketAccess']
+      const connectionChanged =
+        !oldConfig.accountId ||
+        connectionKeys.some(
+          (key) =>
+            String(oldConfig[/** @type {keyof typeof oldConfig} */ (key)] ?? '') !==
+            String(newConfig[/** @type {keyof typeof newConfig} */ (key)] ?? ''),
+        )
+      const hadExplorer = Boolean(this.#explorer)
 
+      // Cancel uploads BEFORE persisting new credentials: in-flight abort
+      // requests must still be signed for and sent to the old bucket.
+      if (connectionChanged) await this.#upload?.cancelAllUploads()
+
+      this.#config.save(newConfig)
       dialog.close()
-      await this.#connectAndLoad()
+
+      if (connectionChanged || !hadExplorer) {
+        const previewDialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
+        if (previewDialog.open) previewDialog.close()
+        this.#exitBatchMode()
+        this.#explorer?.reset()
+        await this.#connectAndLoad()
+      }
     }
 
     dialog.querySelectorAll('form.config-tab-panel').forEach((form) => {
@@ -619,7 +759,13 @@ class App {
     $('#logout-btn').addEventListener('click', async () => {
       const ok = await this.#ui.confirm(t('logoutConfirmTitle'), t('logoutConfirmMsg'))
       if (!ok) return
+      const previewDialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
+      if (previewDialog.open) previewDialog.close()
+      await this.#upload?.cancelAllUploads()
       this.#config.clear()
+      this.#exitBatchMode()
+      this.#explorer?.reset()
+      $('#upload-panel').hidden = true
       $('#app').hidden = true
       this.#showHero()
     })
@@ -642,8 +788,16 @@ class App {
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        this.#ui.hideContextMenu()
+        this.#ui.hideContextMenu(false, true)
       }
+    })
+  }
+
+  /** @param {HTMLElement} card @param {number} x @param {number} y */
+  #openCardMenu(card, x, y) {
+    this.#ui.showContextMenu(x, y, card.dataset.key ?? '', card.dataset.isFolder === 'true', {
+      size: Number(card.dataset.size ?? 0),
+      mod: Number(card.dataset.mod ?? 0),
     })
   }
 
@@ -651,7 +805,7 @@ class App {
     $('#refresh-btn').addEventListener('click', async () => {
       const btn = /** @type {HTMLElement} */ ($('#refresh-btn'))
       btn.classList.add('refreshing')
-      btn.addEventListener('animationend', () => btn.classList.remove('refreshing'), { once: true })
+      setTimeout(() => btn.classList.remove('refreshing'), 700)
       await this.#explorer.refresh()
     })
 
@@ -669,10 +823,7 @@ class App {
         e.stopPropagation()
         const card = /** @type {HTMLElement} */ (menuBtn.closest('.file-card'))
         const rect = menuBtn.getBoundingClientRect()
-        this.#ui.showContextMenu(rect.right, rect.bottom, card.dataset.key ?? '', card.dataset.isFolder === 'true', {
-          size: Number(card.dataset.size ?? 0),
-          mod: Number(card.dataset.mod ?? 0),
-        })
+        this.#openCardMenu(card, rect.right, rect.bottom)
         return
       }
 
@@ -721,10 +872,25 @@ class App {
       const card = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('.file-card'))
       if (card) {
         e.preventDefault()
-        this.#ui.showContextMenu(e.clientX, e.clientY, card.dataset.key ?? '', card.dataset.isFolder === 'true', {
-          size: Number(card.dataset.size ?? 0),
-          mod: Number(card.dataset.mod ?? 0),
-        })
+        this.#openCardMenu(card, e.clientX, e.clientY)
+      }
+    })
+
+    $('#file-grid').addEventListener('keydown', (e) => {
+      const target = /** @type {HTMLElement} */ (e.target)
+      if (!(target instanceof HTMLElement)) return
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        const card = target.closest('.file-card')
+        if (card instanceof HTMLElement) {
+          e.preventDefault()
+          const rect = card.getBoundingClientRect()
+          this.#openCardMenu(card, rect.left + 8, rect.bottom - 8)
+        }
+        return
+      }
+      if ((e.key === 'Enter' || e.key === ' ') && target.classList.contains('file-card')) {
+        e.preventDefault()
+        target.click()
       }
     })
 
@@ -805,7 +971,15 @@ class App {
     })
 
     $('#new-folder-btn').addEventListener('click', async () => {
-      const name = await this.#ui.prompt(t('newFolderTitle'), t('newFolderLabel'))
+      const name = await this.#ui.prompt(t('newFolderTitle'), t('newFolderLabel'), '', {
+        validate: (v) => {
+          const trimmed = v.trim()
+          if (!trimmed || trimmed === '.' || trimmed === '..') return t('nameRequired')
+          const illegal = trimmed.match(/[/\\:*?"<>|\x00-\x1F]/g)
+          if (illegal) return t('folderNameInvalid')
+          return null
+        },
+      })
       if (!name) return
       try {
         const key = this.#explorer.currentPrefix + name
@@ -813,16 +987,12 @@ class App {
         this.#ui.toast(t('folderCreated', { name }), 'success')
         await this.#explorer.refresh()
       } catch (/** @type {any} */ err) {
-        const errorKey = getErrorMessage(err)
-        if (errorKey === 'networkError') {
-          this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-        } else {
-          this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-        }
+        this.#ui.toast(getErrorText(err), 'error')
       }
     })
 
     $('#load-more-btn').addEventListener('click', () => /** @type {FileExplorer} */ (this.#explorer).loadMore())
+    $('#error-retry-btn').addEventListener('click', () => /** @type {FileExplorer} */ (this.#explorer).retry())
 
     const previewDialog = /** @type {HTMLDialogElement} */ ($('#preview-dialog'))
     $('#preview-close').addEventListener('click', () => previewDialog.close())

@@ -272,6 +272,29 @@ const I18N = {
     editContentTypeInvalid: '格式不正确，示例：image/jpeg',
     editingContentType: '正在修改 "{name}" 的 Content-Type...',
     editContentTypeSuccess: '已将 "{name}" 的 Content-Type 修改为 {type}',
+    moreActions: '更多操作',
+    retry: '重试',
+    previewLoading: '加载中…',
+    previewTooLarge: '文件过大，无法预览（最大 {size}），请下载后查看',
+    httpError: '请求失败（HTTP {status}）',
+    pathCopied: '路径已复制',
+    folderNameInvalid: '目录名称不能包含 / \\ : * ? " < > | 或控制字符',
+    customDomainInvalid: '自定义域名格式不正确，请填写如 https://cdn.example.com 的地址',
+    copyIntoItself: '无法复制到目录自身或其子目录中',
+    moveIntoItself: '无法移动到目录自身或其子目录中',
+    batchOverwriteConfirmMsg: '目标位置已存在 {count} 个同名项目，继续将覆盖它们，是否继续？',
+    compressCompressing: '压缩中…',
+    compressDone: '已压缩：{from} → {to}（节省 {savings}%）',
+    compressOriginalBetter: '原图更小，已保留原图（{size}）',
+    compressFailed: '压缩失败，已使用原图',
+    tinifyCompressing: '云端压缩中…',
+    tinifyDone: 'Tinify：{from} → {to}（节省 {savings}%）',
+    tinifyOriginalBetter: 'Tinify：已优化（{size}）',
+    unknownType: '未知类型',
+    nameRequired: '名称不能为空，也不能是 . 或 ..',
+    previewImageFailed: '图片加载失败',
+    viewSwitch: '切换视图',
+    sortOrderSwitch: '排序方向',
   },
   zh_TW: {
     appTitle: 'R2 Web',
@@ -544,6 +567,29 @@ const I18N = {
     editContentTypeInvalid: '格式不正確，範例：image/jpeg',
     editingContentType: '正在修改「{name}」的 Content-Type…',
     editContentTypeSuccess: '已將「{name}」的 Content-Type 修改為 {type}',
+    moreActions: '更多操作',
+    retry: '重試',
+    previewLoading: '載入中…',
+    previewTooLarge: '檔案過大，無法預覽（最大 {size}），請下載後檢視',
+    httpError: '請求失敗（HTTP {status}）',
+    pathCopied: '路徑已複製',
+    folderNameInvalid: '目錄名稱不能包含 / \\ : * ? " < > | 或控制字元',
+    customDomainInvalid: '自訂網域格式不正確，請填寫如 https://cdn.example.com 的網址',
+    copyIntoItself: '無法複製到目錄自身或其子目錄中',
+    moveIntoItself: '無法移動到目錄自身或其子目錄中',
+    batchOverwriteConfirmMsg: '目標位置已存在 {count} 個同名項目，繼續將覆蓋它們，是否繼續？',
+    compressCompressing: '壓縮中…',
+    compressDone: '已壓縮：{from} → {to}（節省 {savings}%）',
+    compressOriginalBetter: '原圖較小，已保留原圖（{size}）',
+    compressFailed: '壓縮失敗，已使用原圖',
+    tinifyCompressing: '雲端壓縮中…',
+    tinifyDone: 'Tinify：{from} → {to}（節省 {savings}%）',
+    tinifyOriginalBetter: 'Tinify：已最佳化（{size}）',
+    unknownType: '未知類型',
+    nameRequired: '名稱不能為空，也不能是 . 或 ..',
+    previewImageFailed: '圖片載入失敗',
+    viewSwitch: '切換檢視',
+    sortOrderSwitch: '排序方向',
   },
   en: {
     appTitle: 'R2 Web',
@@ -821,6 +867,30 @@ const I18N = {
     editContentTypeInvalid: 'Invalid format, e.g. image/jpeg',
     editingContentType: 'Updating Content-Type for "{name}"...',
     editContentTypeSuccess: 'Content-Type of "{name}" updated to {type}',
+    moreActions: 'More actions',
+    retry: 'Retry',
+    previewLoading: 'Loading…',
+    previewTooLarge: 'This file is too large to preview (max {size}). Download it to view.',
+    httpError: 'Request failed (HTTP {status})',
+    pathCopied: 'Path copied',
+    folderNameInvalid: 'Folder names cannot contain / \\ : * ? " < > | or control characters',
+    customDomainInvalid: 'Invalid custom domain. Use a URL such as https://cdn.example.com.',
+    copyIntoItself: "Can't copy a folder into itself or one of its subfolders",
+    moveIntoItself: "Can't move a folder into itself or one of its subfolders",
+    batchOverwriteConfirmMsg:
+      '{count} item(s) already exist at the destination. Continuing will overwrite them. Continue?',
+    compressCompressing: 'Compressing…',
+    compressDone: 'Compressed: {from} → {to} (saved {savings}%)',
+    compressOriginalBetter: 'Original is smaller — kept as is ({size})',
+    compressFailed: 'Compression failed — using the original',
+    tinifyCompressing: 'Compressing in the cloud…',
+    tinifyDone: 'Tinify: {from} → {to} (saved {savings}%)',
+    tinifyOriginalBetter: 'Tinify: optimized ({size})',
+    unknownType: 'Unknown type',
+    nameRequired: "Name can't be empty, '.' or '..'",
+    previewImageFailed: 'Failed to load the image',
+    viewSwitch: 'Switch view',
+    sortOrderSwitch: 'Sort order',
   },
   ja: {
     appTitle: 'R2 Web',
@@ -1101,16 +1171,45 @@ const I18N = {
     editContentTypeInvalid: '形式が正しくありません（例: image/jpeg）',
     editingContentType: '"{name}" の Content-Type を更新しています...',
     editContentTypeSuccess: '"{name}" の Content-Type を {type} に更新しました',
+    moreActions: 'その他の操作',
+    retry: '再試行',
+    previewLoading: '読み込み中…',
+    previewTooLarge: 'ファイルが大きすぎてプレビューできません（最大 {size}）。ダウンロードして確認してください。',
+    httpError: 'リクエストに失敗しました（HTTP {status}）',
+    pathCopied: 'パスをコピーしました',
+    folderNameInvalid: 'フォルダ名に / \\ : * ? " < > | または制御文字は使用できません',
+    customDomainInvalid:
+      'カスタムドメインの形式が正しくありません。https://cdn.example.com のような URL を入力してください。',
+    copyIntoItself: 'フォルダを自身またはサブフォルダにコピーすることはできません',
+    moveIntoItself: 'フォルダを自身またはサブフォルダに移動することはできません',
+    batchOverwriteConfirmMsg: '移動先に同名の項目が {count} 件あります。続行すると上書きされます。続けますか？',
+    compressCompressing: '圧縮中…',
+    compressDone: '圧縮しました：{from} → {to}（{savings}% 節約）',
+    compressOriginalBetter: '元のファイルの方が小さいため、そのまま使用します（{size}）',
+    compressFailed: '圧縮に失敗しました。元のファイルを使用します',
+    tinifyCompressing: 'クラウドで圧縮中…',
+    tinifyDone: 'Tinify：{from} → {to}（{savings}% 節約）',
+    tinifyOriginalBetter: 'Tinify：最適化済み（{size}）',
+    unknownType: '不明なタイプ',
+    nameRequired: '名前は空にできず、. や .. も使用できません',
+    previewImageFailed: '画像の読み込みに失敗しました',
+    viewSwitch: '表示を切り替え',
+    sortOrderSwitch: '並び順',
   },
 }
 
 /** @typedef {keyof typeof I18N} Lang */
 /** @typedef {keyof typeof I18N.en} I18nKey */
 
+/** @param {unknown} lang @returns {lang is Lang} */
+function isLang(lang) {
+  return typeof lang === 'string' && Object.hasOwn(I18N, lang)
+}
+
 /** @returns {Lang} */
 function getInitialLang() {
   const saved = localStorage.getItem(LANG_KEY)
-  if (saved) return /** @type {Lang} */ (saved)
+  if (isLang(saved)) return saved
 
   const browserLang = navigator.language || ''
 
@@ -1128,18 +1227,21 @@ function getInitialLang() {
 let currentLang = getInitialLang()
 /** @param {I18nKey} key @param {Record<string, string | number>} [params] @returns {string} */
 function t(key, params = {}) {
-  let str = I18N[currentLang]?.[key] || I18N.en[key] || key
+  const lang = isLang(currentLang) ? currentLang : 'en'
+  let str = I18N[lang]?.[key] ?? I18N.en[key] ?? key
   for (const [k, v] of Object.entries(params)) {
-    str = str.replace(`{${k}}`, String(v))
+    str = str.replaceAll(`{${k}}`, () => String(v))
   }
   return str
 }
 /** @param {Lang} lang */
 function setLang(lang) {
+  if (!isLang(lang)) return currentLang
   currentLang = lang
   localStorage.setItem(LANG_KEY, lang)
+  return currentLang
 }
 function getCurrentLang() {
   return currentLang
 }
-export { I18N, t, setLang, getCurrentLang }
+export { I18N, t, setLang, getCurrentLang, isLang }

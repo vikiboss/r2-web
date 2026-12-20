@@ -3,13 +3,18 @@ import { IMAGE_RE } from './constants.js'
 import { t } from './i18n.js'
 import { R2Client } from './r2-client.js'
 import { UIManager } from './ui-manager.js'
-import { $, formatDate, getErrorMessage, getFileIconSvg, extractFileName, getFileType } from './utils.js'
+import { $, formatDate, getErrorText, getErrorMessage, getFileIconSvg, extractFileName, getFileType } from './utils.js'
 
 /** @typedef {{ key: string; isFolder: boolean; size?: number; lastModified?: string }} FileItem */
 /** @typedef {{ data: { folders: FileItem[], files: FileItem[], isTruncated: boolean, nextToken: string }, ts: number }} CacheEntry */
 /** @typedef {{ key: string; isFolder: boolean }} SelectionItem */
 
 const CACHE_TTL = 5 * 60 * 1000 // 5 minutes
+const CACHE_MAX_ENTRIES = 100
+// Very large folders are still browsable, but we stop auto-loading and let the
+// user explicitly request more instead of blocking the UI on thousands of DOM nodes.
+const AUTO_LOAD_LIMIT = 2000
+const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 class FileExplorer {
   /** @type {R2Client} */
@@ -30,7 +35,10 @@ class FileExplorer {
   #selection = new Map()
   /** @type {((count: number) => void) | null} */
   #onSelectionChange = null
+  /** @type {((error: unknown) => void) | null} */
+  #onAuthError = null
   #loadGen = 0
+  #isLoading = false
 
   /** @param {R2Client} r2 @param {UIManager} ui */
   constructor(r2, ui) {
@@ -48,7 +56,7 @@ class FileExplorer {
           }
         }
       },
-      { rootMargin: '120px' },
+      { rootMargin: '160px' },
     )
   }
 
@@ -67,6 +75,11 @@ class FileExplorer {
   /** @param {(count: number) => void} cb */
   setOnSelectionChange(cb) {
     this.#onSelectionChange = cb
+  }
+
+  /** @param {(error: unknown) => void} cb */
+  setOnAuthError(cb) {
+    this.#onAuthError = cb
   }
 
   /** @returns {SelectionItem[]} */
@@ -136,7 +149,7 @@ class FileExplorer {
 
   #resortAndRender() {
     if (this.#loadedItems.length === 0) return
-    $('#file-grid').innerHTML = ''
+    this.#clearGrid()
     this.#renderItems(this.#sortItems(this.#loadedItems))
     this.#restoreSelectionUI()
   }
@@ -154,6 +167,12 @@ class FileExplorer {
     })
   }
 
+  #clearGrid() {
+    this.#thumbnailObserver.disconnect()
+    const grid = $('#file-grid')
+    if (grid) grid.innerHTML = ''
+  }
+
   /** @param {string} prefix */
   async navigate(prefix) {
     this.clearSelection()
@@ -161,22 +180,32 @@ class FileExplorer {
     this.#continuationToken = ''
     this.#loadedItems = []
     this.#loadGen++
-    $('#file-grid').innerHTML = ''
+    this.#clearGrid()
     $('#load-more').hidden = true
     $('#item-count').hidden = true
+    $('#empty-state').hidden = true
+    this.#ui.hideErrorState()
     this.#updateBreadcrumb()
     await this.#loadAllPages(true)
   }
 
   async loadMore() {
-    if (!this.#continuationToken) return
+    if (!this.#continuationToken || this.#isLoading) return
     await this.#loadAllPages(false)
   }
 
   /** @param {boolean} isInitial @param {boolean} [bypassCache] */
   async #loadAllPages(isInitial, bypassCache = false) {
     const gen = this.#loadGen
-    if (isInitial) this.#ui.showSkeleton()
+    this.#isLoading = true
+    if (isInitial) {
+      this.#ui.showSkeleton()
+      this.#ui.hideErrorState()
+    }
+
+    let loadError = /** @type {unknown} */ (null)
+    const startCount = this.#loadedItems.length
+
     try {
       do {
         const cacheKey = `${this.#prefix}::${this.#continuationToken}`
@@ -187,47 +216,92 @@ class FileExplorer {
           result = cached.data
         } else {
           result = await this.#r2.listObjects(this.#prefix, this.#continuationToken)
+          if (gen !== this.#loadGen) return
           this.#cache.set(cacheKey, { data: result, ts: Date.now() })
+          if (this.#cache.size > CACHE_MAX_ENTRIES) {
+            const oldestKey = this.#cache.keys().next().value
+            if (oldestKey !== undefined) this.#cache.delete(oldestKey)
+          }
         }
 
         if (gen !== this.#loadGen) return
 
         this.#continuationToken = result.isTruncated ? result.nextToken : ''
         this.#loadedItems.push(...result.folders, ...result.files)
+        if (this.#loadedItems.length - startCount >= AUTO_LOAD_LIMIT) break
       } while (this.#continuationToken)
-
-      if (gen !== this.#loadGen) return
-
-      if (isInitial) this.#ui.hideSkeleton()
-
-      const sorted = this.#sortItems(this.#loadedItems)
-      if (sorted.length === 0) {
-        this.#ui.showEmptyState()
-      } else {
-        this.#ui.hideEmptyState()
-        $('#file-grid').innerHTML = ''
-        this.#renderItems(sorted)
-        this.#restoreSelectionUI()
-      }
-
-      const countEl = $('#item-count')
-      countEl.textContent = t('itemsTotal', { count: this.#loadedItems.length })
-      countEl.hidden = this.#loadedItems.length === 0
-      $('#load-more').hidden = true
     } catch (/** @type {any} */ err) {
-      if (isInitial) this.#ui.hideSkeleton()
-
+      if (gen !== this.#loadGen) return
       const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
+      if (errorKey === 'http401Error' || errorKey === 'http403Error') {
+        this.#ui.hideSkeleton()
+        this.#onAuthError?.(err)
+        return
       }
-
-      if (err.message === 'HTTP_401' || err.message === 'HTTP_403') {
-        throw err
-      }
+      loadError = err
+      this.#ui.toast(getErrorText(err), 'error')
+    } finally {
+      if (gen === this.#loadGen) this.#isLoading = false
     }
+
+    if (gen !== this.#loadGen) return
+
+    if (isInitial) this.#ui.hideSkeleton()
+
+    const sorted = this.#sortItems(this.#loadedItems)
+    if (sorted.length > 0) {
+      this.#ui.hideEmptyState()
+      this.#ui.hideErrorState()
+      $('#file-grid').hidden = false
+      this.#clearGrid()
+      this.#renderItems(sorted)
+      this.#restoreSelectionUI()
+    } else if (loadError) {
+      $('#file-grid').hidden = true
+      this.#ui.showErrorState(getErrorText(loadError))
+    } else {
+      this.#ui.showEmptyState()
+    }
+
+    const countEl = $('#item-count')
+    countEl.hidden = this.#loadedItems.length === 0
+    this.updateCountDisplay()
+    $('#load-more').hidden = !this.#continuationToken || this.#loadedItems.length === 0
+  }
+
+  /** Retry the last failed listing without discarding what was already loaded. */
+  async retry() {
+    if (this.#isLoading) return
+    await this.#loadAllPages(this.#loadedItems.length === 0, true)
+  }
+
+  /** Re-render the current items (e.g. after a language change). */
+  rerender() {
+    if (this.#loadedItems.length === 0) return
+    this.#clearGrid()
+    this.#renderItems(this.#sortItems(this.#loadedItems))
+    this.#restoreSelectionUI()
+    this.updateCountDisplay()
+  }
+
+  /** Reset the explorer state when switching to another bucket/config. */
+  reset() {
+    this.clearSelection()
+    this.#cache.clear()
+    this.#prefix = ''
+    this.#continuationToken = ''
+    this.#loadedItems = []
+    this.#loadGen++
+    this.#isLoading = false
+    this.#clearGrid()
+    this.#ui.hideSkeleton()
+    this.#ui.hideErrorState()
+    this.#ui.hideEmptyState()
+    $('#file-grid').hidden = false
+    $('#load-more').hidden = true
+    $('#item-count').hidden = true
+    $('#dropzone').hidden = true
+    this.#updateBreadcrumb()
   }
 
   invalidateCache(prefix = '') {
@@ -236,32 +310,35 @@ class FileExplorer {
       return
     }
     for (const key of this.#cache.keys()) {
-      if (key.startsWith(prefix + '::') || key.startsWith(prefix)) {
-        this.#cache.delete(key)
-      }
+      if (key.startsWith(prefix)) this.#cache.delete(key)
     }
   }
 
   updateCountDisplay() {
-    if (this.#loadedItems.length === 0) return
-    const isTruncated = !!this.#continuationToken
-    $('#item-count').textContent = isTruncated
+    const countEl = $('#item-count')
+    if (this.#loadedItems.length === 0) {
+      countEl.hidden = true
+      return
+    }
+    countEl.hidden = false
+    countEl.textContent = this.#continuationToken
       ? t('itemsPartial', { count: this.#loadedItems.length })
       : t('itemsTotal', { count: this.#loadedItems.length })
   }
 
   /** @param {FileItem[]} items @returns {FileItem[]} */
   #sortItems(items) {
-    const { true: folders = [], false: files = [] } = Object.groupBy(items, (i) => String(i.isFolder))
+    const names = new Map(items.map((item) => [item.key, extractFileName(item.key)]))
+    const nameOf = (/** @type {FileItem} */ item) => names.get(item.key) ?? ''
 
     /** @type {(a: FileItem, b: FileItem) => number} */
-    const byName = (a, b) => extractFileName(a.key).localeCompare(extractFileName(b.key))
+    const byName = (a, b) => FILE_NAME_COLLATOR.compare(nameOf(a), nameOf(b))
 
     /** @type {Record<string, (a: FileItem, b: FileItem) => number>} */
     const comparators = {
       name: byName,
-      date: (a, b) => new Date(a.lastModified ?? 0).getTime() - new Date(b.lastModified ?? 0).getTime(),
-      size: (a, b) => (a.size ?? 0) - (b.size ?? 0),
+      date: (a, b) => (Date.parse(a.lastModified ?? '') || 0) - (Date.parse(b.lastModified ?? '') || 0) || byName(a, b),
+      size: (a, b) => (a.size ?? 0) - (b.size ?? 0) || byName(a, b),
     }
 
     const cmp = comparators[this.#sortBy] ?? byName
@@ -269,6 +346,11 @@ class FileExplorer {
       this.#sortOrder === 'asc' ? cmp : (/** @type {FileItem} */ a, /** @type {FileItem} */ b) => cmp(b, a)
     const directedByName =
       this.#sortOrder === 'asc' ? byName : (/** @type {FileItem} */ a, /** @type {FileItem} */ b) => byName(b, a)
+
+    // GroupBy returns { true: folders, false: files }.
+    const groups = /** @type {Record<string, FileItem[]>} */ (Object.groupBy(items, (i) => String(i.isFolder)))
+    const folders = groups.true ?? []
+    const files = groups.false ?? []
     return [...folders.toSorted(directedByName), ...files.toSorted(directedCmp)]
   }
 
@@ -289,6 +371,8 @@ class FileExplorer {
   #createFileCard(item) {
     const card = document.createElement('div')
     card.className = 'file-card'
+    card.tabIndex = 0
+    card.setAttribute('role', 'button')
     card.dataset.key = item.key
     card.dataset.isFolder = String(item.isFolder)
     if (!item.isFolder) {
@@ -300,6 +384,7 @@ class FileExplorer {
 
     const name = extractFileName(item.key)
     const isImage = !item.isFolder && IMAGE_RE.test(item.key)
+    card.setAttribute('aria-label', name)
 
     let iconHtml
     if (item.isFolder) {
@@ -307,7 +392,7 @@ class FileExplorer {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
       </div>`
     } else if (isImage) {
-      iconHtml = `<img class="file-card-thumb" alt="" loading="lazy">`
+      iconHtml = `<img class="file-card-thumb" alt="" loading="lazy" decoding="async">`
     } else {
       const fileType = getFileType(item.key)
       iconHtml = `<div class="file-card-icon ${fileType}">
@@ -316,6 +401,7 @@ class FileExplorer {
     }
 
     const checkboxLabel = t('selectFile')
+    const moreLabel = t('moreActions')
     card.innerHTML = `
       <span class="file-card-checkbox-wrap" title="${checkboxLabel}">
         <input type="checkbox" aria-label="${checkboxLabel}">
@@ -331,7 +417,7 @@ class FileExplorer {
           : ''
       }
       <div class="file-card-actions">
-        <button type="button" class="icon-btn sm file-card-menu" title="More">
+        <button type="button" class="icon-btn sm file-card-menu" title="${moreLabel}" aria-label="${moreLabel}">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
         </button>
       </div>
@@ -351,10 +437,17 @@ class FileExplorer {
   async #lazyLoadThumbnail(card, key) {
     try {
       const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-      const img = /** @type {HTMLImageElement} */ ($('img', card))
+      if (!card.isConnected) return
+      const img = /** @type {HTMLImageElement | null} */ (card.querySelector('img.file-card-thumb'))
       if (!img) return
       img.onload = () => img.classList.add('loaded')
-      img.onerror = () => img.classList.add('loaded')
+      img.onerror = () => {
+        // Fall back to the generic file icon instead of leaving a broken image.
+        const fallback = document.createElement('div')
+        fallback.className = 'file-card-icon image'
+        fallback.innerHTML = getFileIconSvg('image')
+        img.replaceWith(fallback)
+      }
       img.src = url
     } catch {
       /* ignore thumbnail failures */
@@ -397,7 +490,11 @@ class FileExplorer {
     this.#continuationToken = ''
     this.#loadedItems = []
     this.#loadGen++
-    $('#file-grid').innerHTML = ''
+    this.#isLoading = false
+    this.#clearGrid()
+    $('#load-more').hidden = true
+    $('#item-count').hidden = true
+    this.#ui.hideErrorState()
     this.#updateBreadcrumb()
     await this.#loadAllPages(true, true)
   }

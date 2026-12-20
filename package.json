@@ -10,7 +10,8 @@
     "dev": "npx -y serve ./src -p 5500",
     "format": "prettier --write ./src/**/*.{ts,tsx,js,jsx,json,css,md,html} --no-error-on-unmatched-pattern",
     "typecheck": "tsc --noEmit --project tsconfig.json",
-    "release": "bumpp"
+    "release": "bumpp",
+    "test": "node --test tests/"
   },
   "prettier": {
     "semi": false,

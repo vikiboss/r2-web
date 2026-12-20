@@ -1,21 +1,39 @@
 import dayjs from 'dayjs'
 import { IMAGE_RE, VIDEO_RE, AUDIO_RE, DOCUMENT_RE, ARCHIVE_RE, CODE_RE, TEXT_RE } from './constants.js'
-import { getCurrentLang } from './i18n.js'
+import { getCurrentLang, t } from './i18n.js'
 
 /** @type {<T extends HTMLElement = HTMLElement>(sel: string, ctx?: ParentNode) => T} */
 const $ = (sel, ctx = document) => /** @type {*} */ (ctx.querySelector(sel))
 
+const DATE_LOCALES = /** @type {Record<string, string>} */ ({
+  zh: 'zh-CN',
+  zh_TW: 'zh-TW',
+  ja: 'ja-JP',
+  en: 'en-US',
+})
+
+/** @type {Map<string, Intl.DateTimeFormat>} */
+const dateFormatters = new Map()
+
 /** @param {string|number|Date} dateStr @returns {string} */
 function formatDate(dateStr) {
-  const d = new Date(dateStr)
-  const currentLang = getCurrentLang()
-  return d.toLocaleDateString(currentLang === 'zh' ? 'zh-CN' : currentLang === 'ja' ? 'ja-JP' : 'en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
+  if (dateStr === undefined || dateStr === null || dateStr === '') return '—'
+  const d = dateStr instanceof Date ? dateStr : new Date(dateStr)
+  if (Number.isNaN(d.getTime())) return '—'
+
+  const locale = DATE_LOCALES[getCurrentLang()] ?? 'en-US'
+  let formatter = dateFormatters.get(locale)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    dateFormatters.set(locale, formatter)
+  }
+  return formatter.format(d)
 }
 
 /** @param {string} key @returns {string} */
@@ -36,22 +54,39 @@ function getFileType(key) {
   return 'file'
 }
 
-/** @typedef {'http401Error' | 'http403Error' | 'http404Error' | 'corsError' | 'networkError'} ErrorMessageKey */
+/** @typedef {'http401Error' | 'http403Error' | 'http404Error' | 'httpError' | 'corsError' | 'networkError'} ErrorMessageKey */
 
 /**
- * Get user-friendly error message based on error type
- * @param {Error} err - Error object
+ * Get user-friendly error message key based on error type
+ * @param {unknown} err - Error object
  * @returns {ErrorMessageKey} - i18n key for the error message
  */
 function getErrorMessage(err) {
-  const msg = err.message
+  const error = /** @type {any} */ (err)
+  const msg = typeof error?.message === 'string' ? error.message : ''
   if (msg === 'HTTP_401') return 'http401Error'
   if (msg === 'HTTP_403') return 'http403Error'
   if (msg === 'HTTP_404') return 'http404Error'
-  if (err instanceof TypeError && msg.includes('Failed to fetch')) {
+  if (/^HTTP \d{3}$/.test(msg)) return 'httpError'
+
+  if (/load failed|failed to fetch|networkerror|network request failed/i.test(msg)) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'networkError'
     return 'corsError'
   }
   return 'networkError'
+}
+
+/**
+ * Translate an error into a user-facing, localized message.
+ * @param {unknown} err
+ * @returns {string}
+ */
+function getErrorText(err) {
+  const error = err instanceof Error ? err : new Error(String(err))
+  const key = getErrorMessage(error)
+  if (key === 'httpError') return t('httpError', { status: error.message.slice(5) })
+  if (key === 'networkError') return t('networkError', { msg: error.message })
+  return t(key)
 }
 
 /** @param {'image'|'video'|'audio'|'text'|'document'|'archive'|'code'|'file'} type @returns {string} */
@@ -89,101 +124,100 @@ function getBaseName(name) {
   return i > 0 ? name.slice(0, i) : name
 }
 
+const MIME_TYPES = /** @type {Record<string, string>} */ ({
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+  mp4: 'video/mp4',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  m4v: 'video/x-m4v',
+  webm: 'video/webm',
+  ogg: 'video/ogg',
+  mov: 'video/quicktime',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  m4a: 'audio/mp4',
+  opus: 'audio/ogg',
+  wma: 'audio/x-ms-wma',
+  json: 'application/json',
+  jsonl: 'application/jsonl',
+  webmanifest: 'application/manifest+json',
+  xml: 'application/xml',
+  pdf: 'application/pdf',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  cjs: 'text/javascript',
+  ts: 'text/typescript',
+  mts: 'text/typescript',
+  jsx: 'text/jsx',
+  tsx: 'text/tsx',
+  yaml: 'application/x-yaml',
+  yml: 'application/x-yaml',
+  toml: 'application/toml',
+  ini: 'text/plain',
+  log: 'text/plain',
+  sh: 'application/x-sh',
+  bash: 'application/x-sh',
+  py: 'text/x-python',
+  rb: 'text/x-ruby',
+  go: 'text/x-go',
+  rs: 'text/x-rust',
+  java: 'text/x-java',
+  c: 'text/x-c',
+  cpp: 'text/x-c++',
+  h: 'text/x-c',
+  hpp: 'text/x-c++',
+  sql: 'application/sql',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  env: 'text/plain',
+  gitignore: 'text/plain',
+  dockerfile: 'text/plain',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  rtf: 'application/rtf',
+  zip: 'application/zip',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+  tar: 'application/x-tar',
+  gz: 'application/gzip',
+  bz2: 'application/x-bzip2',
+  xz: 'application/x-xz',
+  tgz: 'application/gzip',
+  lrc: 'application/lrc',
+  cert: 'application/x-x509-ca-cert',
+  pem: 'application/x-x509-ca-cert',
+  key: 'application/pgp-keys',
+})
+
 /** @param {string} key @returns {string} */
 function getMimeType(key) {
-  const ext = getExtension(key).toLowerCase()
-  /** @type {Record<string, string>} */
-  //   export const IMAGE_RE = /\.(jpg|jpeg|png|gif|webp|svg|ico|bmp|avif)$/i
-  // export const COMPRESSIBLE_IMAGE_RE = /\.(jpe?g|png|webp|avif)$/i
-  // export const TEXT_RE =
-  //   /\.(txt|md|json|xml|csv|html|css|js|ts|jsx|tsx|yaml|yml|toml|ini|cfg|conf|log|sh|bash|py|rb|go|rs|java|c|cpp|h|hpp|sql|env|gitignore|dockerfile)$/i
-  // export const AUDIO_RE = /\.(mp3|wav|ogg|flac|aac|m4a|wma)$/i
-  // export const VIDEO_RE = /\.(mp4|webm|ogg|mov|avi|mkv|m4v)$/i
-  // export const DOCUMENT_RE = /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|odt|ods|odp|rtf)$/i
-  // export const ARCHIVE_RE = /\.(zip|rar|7z|tar|gz|bz2|xz|tgz)$/i
-  // export const CODE_RE = /\.(js|ts|jsx|tsx|py|rb|go|rs|java|c|cpp|h|hpp|sh|bash)$/i
-
-  const map = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    gif: 'image/gif',
-    webp: 'image/webp',
-    svg: 'image/svg+xml',
-    ico: 'image/x-icon',
-    bmp: 'image/bmp',
-    avif: 'image/avif',
-    mp4: 'video/mp4',
-    avi: 'video/x-msvideo',
-    mkv: 'video/x-matroska',
-    m4v: 'video/x-m4v',
-    webm: 'video/webm',
-    ogg: 'video/ogg',
-    mov: 'video/quicktime',
-    mp3: 'audio/mpeg',
-    wav: 'audio/wav',
-    flac: 'audio/flac',
-    aac: 'audio/aac',
-    m4a: 'audio/mp4',
-    wma: 'audio/x-ms-wma',
-    json: 'application/json',
-    xml: 'application/xml',
-    pdf: 'application/pdf',
-    html: 'text/html',
-    css: 'text/css',
-    js: 'text/javascript',
-    ts: 'text/typescript',
-    jsx: 'text/jsx',
-    tsx: 'text/tsx',
-    mjs: 'text/javascript',
-    mts: 'text/typescript',
-    yaml: 'application/x-yaml',
-    yml: 'application/x-yaml',
-    toml: 'application/toml',
-    ini: 'text/plain',
-    log: 'text/plain',
-    sh: 'application/x-sh',
-    bash: 'application/x-sh',
-    py: 'text/x-python',
-    rb: 'text/x-ruby',
-    go: 'text/x-go',
-    rs: 'text/x-rust',
-    java: 'text/x-java',
-    c: 'text/x-c',
-    cpp: 'text/x-c++',
-    h: 'text/x-c',
-    hpp: 'text/x-c++',
-    txt: 'text/plain',
-    md: 'text/markdown',
-    csv: 'text/csv',
-    env: 'text/plain',
-    gitignore: 'text/plain',
-    dockerfile: 'text/plain',
-    doc: 'application/msword',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xls: 'application/vnd.ms-excel',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    ppt: 'application/vnd.ms-powerpoint',
-    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    odt: 'application/vnd.oasis.opendocument.text',
-    ods: 'application/vnd.oasis.opendocument.spreadsheet',
-    odp: 'application/vnd.oasis.opendocument.presentation',
-    rtf: 'application/rtf',
-    zip: 'application/zip',
-    rar: 'application/vnd.rar',
-    '7z': 'application/x-7z-compressed',
-    tar: 'application/x-tar',
-    gz: 'application/gzip',
-    bz2: 'application/x-bzip2',
-    xz: 'application/x-xz',
-    tgz: 'application/gzip',
-    lrc: 'application/lrc',
-    cert: 'application/x-x509-ca-cert',
-    pem: 'application/x-x509-ca-cert',
-    key: 'application/pgp-keys',
-  }
-
-  return map[ext] || 'application/octet-stream'
+  const name = extractFileName(key).toLowerCase()
+  const ext = getExtension(name).toLowerCase()
+  if (ext && MIME_TYPES[ext]) return MIME_TYPES[ext]
+  // Dotfiles such as `.env` / `.gitignore` have no extension but still have a MIME type.
+  if (name.startsWith('.') && MIME_TYPES[name.slice(1)]) return MIME_TYPES[name.slice(1)]
+  return 'application/octet-stream'
 }
 
 /** @param {string} key @returns {string} */
@@ -191,13 +225,11 @@ function encodeS3Key(key) {
   return key.split('/').map(encodeURIComponent).join('/')
 }
 
-/** @param {File} file @returns {Promise<string>} */
+/** @param {File|Blob} file @returns {Promise<string>} */
 async function computeFileHash(file) {
   const buffer = await file.arrayBuffer()
   const hashBuffer = await crypto.subtle.digest('SHA-256', buffer)
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
+  return Array.from(new Uint8Array(hashBuffer), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 /** @param {string} template @param {File} file @returns {Promise<string>} */
@@ -209,17 +241,76 @@ async function applyFilenameTemplate(template, file) {
   const base = getBaseName(originalName)
   const needsHash = /\[hash(?::\d+)?\]/.test(template)
   const fileHash = needsHash ? await computeFileHash(file) : ''
+  const now = dayjs()
+  const uuid = crypto.randomUUID()
 
+  // Every replacement uses a function so `$&`, `$'` and similar sequences in a
+  // filename are treated literally instead of being interpreted by String.replace.
   let result = template
-  result = result.replace(/\[name\]/g, base)
-  result = result.replace(/\[ext\]/g, ext)
-  result = result.replace(/\[timestamp\]/g, String(Math.floor(Date.now() / 1000)))
-  result = result.replace(/\[uuid\]/g, crypto.randomUUID())
-  result = result.replace(/\[hash:(\d+)\]/g, (_, n) => fileHash.slice(0, parseInt(/** @type {string} */ (n), 10)))
-  result = result.replace(/\[hash\]/g, fileHash.slice(0, 6))
-  result = result.replace(/\[date:([^\]]+)\]/g, (_, format) => dayjs().format(/** @type {string} */ (format)))
+  result = result.replace(/\[name\]/g, () => base)
+  result = result.replace(/\[ext\]/g, () => ext)
+  result = result.replace(/\[timestamp\]/g, () => String(now.unix()))
+  result = result.replace(/\[uuid\]/g, () => uuid)
+  result = result.replace(/\[hash:(\d+)\]/g, (_, n) => fileHash.slice(0, Math.min(64, parseInt(n, 10))))
+  result = result.replace(/\[hash\]/g, () => fileHash.slice(0, 6))
+  result = result.replace(/\[date:([^\]]+)\]/g, (_, format) => now.format(format))
 
-  return result
+  // Treat the template output as a clean relative S3 key: no leading slash, no
+  // duplicated separators and no accidental trailing folder marker.
+  result = result
+    .replace(/\/{2,}/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+  return result || originalName
+}
+
+/**
+ * Escape a value for safe interpolation into HTML text / attribute values.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeHtml(value) {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+/** Trigger a browser download for a (pre-signed) URL. @param {string} url */
+function triggerDownload(url) {
+  const a = document.createElement('a')
+  a.href = url
+  a.rel = 'noopener'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
+/**
+ * Run async tasks with a bounded concurrency, preserving result order.
+ * @template T
+ * @param {Array<() => Promise<T>>} tasks
+ * @param {number} limit
+ * @returns {Promise<PromiseSettledResult<T>[]>}
+ */
+async function runWithConcurrency(tasks, limit) {
+  const results = /** @type {PromiseSettledResult<T>[]} */ (new Array(tasks.length))
+  let nextIndex = 0
+  const workerCount = Math.max(1, Math.min(Math.floor(limit) || 1, tasks.length))
+  const worker = async () => {
+    while (nextIndex < tasks.length) {
+      const i = nextIndex++
+      try {
+        results[i] = { status: 'fulfilled', value: await tasks[i]() }
+      } catch (e) {
+        results[i] = { status: 'rejected', reason: e }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, worker))
+  return results
 }
 
 export {
@@ -228,6 +319,7 @@ export {
   extractFileName,
   getFileType,
   getErrorMessage,
+  getErrorText,
   getFileIconSvg,
   getExtension,
   getBaseName,
@@ -235,4 +327,7 @@ export {
   encodeS3Key,
   computeFileHash,
   applyFilenameTemplate,
+  escapeHtml,
+  triggerDownload,
+  runWithConcurrency,
 }

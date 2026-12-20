@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' https://esm.run https://cdn.jsdelivr.net 'unsafe-inline' 'wasm-unsafe-eval'; connect-src 'self' https:; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; worker-src blob:; frame-src 'none'; object-src 'none';"
@@ -31,8 +32,22 @@
     <!-- Theme Color -->
     <meta name="theme-color" content="#F6821F" />
 
-    <link rel="preconnect" href="https://esm.run" />
-    <link rel="preconnect" href="https://r2.cloudflarestorage.com" />
+    <link rel="preconnect" href="https://esm.run" crossorigin />
+    <link rel="dns-prefetch" href="https://esm.run" />
+    <link rel="modulepreload" href="main.js" />
+    <script>
+      ;(() => {
+        try {
+          const saved = localStorage.getItem('r2-manager-theme')
+          document.documentElement.dataset.theme =
+            saved === 'light' || saved === 'dark'
+              ? saved
+              : window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+        } catch {}
+      })()
+    </script>
     <link rel="stylesheet" href="style.css" />
     <script type="importmap">
       {
@@ -52,7 +67,7 @@
   </head>
   <body>
     <!-- Config Dialog -->
-    <dialog id="config-dialog">
+    <dialog id="config-dialog" aria-labelledby="config-title">
       <div id="config-form" class="dialog-panel">
         <div class="dialog-header">
           <h2 id="config-title">R2 Web</h2>
@@ -990,9 +1005,28 @@
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
-            上传文件
+            <span id="empty-upload-text">上传文件</span>
           </button>
           <small class="text-secondary" id="empty-upload-hint">拖放、粘贴或点击上传</small>
+        </div>
+        <div class="error-state" id="error-state" hidden>
+          <svg
+            class="icon icon-xl text-secondary"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <p id="error-state-message"></p>
+          <button type="button" class="btn secondary sm" id="error-retry-btn">
+            <span id="error-retry-text">重试</span>
+          </button>
         </div>
         <div class="file-grid" id="file-grid"></div>
 
@@ -1009,7 +1043,7 @@
     </div>
 
     <!-- Preview Dialog -->
-    <dialog id="preview-dialog">
+    <dialog id="preview-dialog" aria-labelledby="preview-filename">
       <div class="dialog-panel" tabindex="-1" autofocus>
         <div class="dialog-header">
           <span class="truncate" id="preview-filename"></span>
@@ -1280,7 +1314,7 @@
     </div>
 
     <!-- Prompt Dialog -->
-    <dialog id="prompt-dialog">
+    <dialog id="prompt-dialog" aria-labelledby="prompt-title">
       <form id="prompt-form" method="dialog">
         <div class="dialog-header">
           <h2 id="prompt-title">提示</h2>
@@ -1291,7 +1325,7 @@
             <label for="prompt-input" id="prompt-label">值</label>
             <input id="prompt-input" type="text" required autocomplete="off" />
             <p id="prompt-preview" hidden></p>
-            <p id="prompt-error" class="field-error" hidden></p>
+            <p id="prompt-error" class="field-error" role="alert" hidden></p>
           </div>
         </div>
         <div class="dialog-footer">
@@ -1302,7 +1336,7 @@
     </dialog>
 
     <!-- Filename Path Dialog -->
-    <dialog id="filename-path-dialog">
+    <dialog id="filename-path-dialog" aria-labelledby="filename-path-title">
       <form id="filename-path-form" method="dialog">
         <div class="dialog-header">
           <h2 id="filename-path-title">路径选择</h2>
@@ -1342,7 +1376,7 @@
     </dialog>
 
     <!-- Confirm Dialog -->
-    <dialog id="confirm-dialog">
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
       <form id="confirm-form" method="dialog">
         <div class="dialog-header">
           <h2 id="confirm-title">确认</h2>
@@ -1358,7 +1392,7 @@
     </dialog>
 
     <!-- Overwrite Confirm Dialog -->
-    <dialog id="overwrite-dialog">
+    <dialog id="overwrite-dialog" aria-labelledby="overwrite-title">
       <div class="dialog-panel">
         <div class="dialog-header">
           <h2 id="overwrite-title">文件已存在</h2>
@@ -1376,7 +1410,7 @@
     </dialog>
 
     <!-- File QR Dialog -->
-    <dialog id="file-qr-dialog">
+    <dialog id="file-qr-dialog" aria-labelledby="file-qr-title">
       <div class="dialog-panel">
         <div class="dialog-header">
           <h2 id="file-qr-title">二维码</h2>
@@ -1414,7 +1448,7 @@
     </dialog>
 
     <!-- Share Dialog -->
-    <dialog id="share-dialog">
+    <dialog id="share-dialog" aria-labelledby="share-dialog-title">
       <div class="dialog-panel">
         <div class="dialog-header">
           <h2 id="share-dialog-title">分享配置</h2>

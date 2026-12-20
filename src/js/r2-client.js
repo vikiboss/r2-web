@@ -5,6 +5,30 @@ import { ConfigManager } from './config-manager.js'
 
 /** @typedef {{ key: string; isFolder: boolean; size?: number; lastModified?: string }} FileItem */
 
+const HTTP_ERRORS = {
+  401: 'HTTP_401',
+  403: 'HTTP_403',
+  404: 'HTTP_404',
+}
+
+/** @param {Response} res @returns {Error} */
+function responseError(res) {
+  const code = HTTP_ERRORS[/** @type {keyof typeof HTTP_ERRORS} */ (res.status)]
+  return new Error(code ?? `HTTP ${res.status}`)
+}
+
+/** @param {string} text @returns {Document} */
+function parseXml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml')
+  if (doc.querySelector('parsererror')) throw new Error('Invalid XML response from R2')
+  return doc
+}
+
+/** @param {Document} doc @returns {string} */
+function xmlErrorMessage(doc) {
+  return doc.querySelector('Error > Message')?.textContent?.trim() ?? ''
+}
+
 class R2Client {
   /** @type {AwsClient | null} */
   #client = null
@@ -13,6 +37,7 @@ class R2Client {
 
   /** @param {ConfigManager} configManager */
   init(configManager) {
+    if (!configManager.isValid()) throw new Error('AUTH_FAILED')
     this.#config = configManager
     const cfg = configManager.get()
     this.#client = new AwsClient({
@@ -20,28 +45,38 @@ class R2Client {
       secretAccessKey: cfg.secretAccessKey,
       service: 's3',
       region: 'auto',
+      // aws4fetch otherwise retries failed requests 10 times with exponential
+      // backoff (~50s), leaving the UI stuck on a skeleton before showing an error.
+      retries: 2,
     })
+  }
+
+  /** @returns {AwsClient} */
+  #aws() {
+    if (!this.#client) throw new Error('AUTH_FAILED')
+    return this.#client
+  }
+
+  /** @returns {ConfigManager} */
+  #cfg() {
+    if (!this.#config) throw new Error('AUTH_FAILED')
+    return this.#config
   }
 
   /** @param {string} [prefix] @param {string} [continuationToken] */
   async listObjects(prefix = '', continuationToken = '') {
-    const url = new URL(/** @type {ConfigManager} */ (this.#config).getBucketUrl())
+    const url = new URL(this.#cfg().getBucketUrl())
     url.searchParams.set('list-type', '2')
     url.searchParams.set('delimiter', '/')
     url.searchParams.set('max-keys', String(PAGE_SIZE))
     if (prefix) url.searchParams.set('prefix', prefix)
     if (continuationToken) url.searchParams.set('continuation-token', continuationToken)
 
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString())
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
-    }
+    const res = await this.#aws().fetch(url.toString())
+    if (!res.ok) throw responseError(res)
 
-    const text = await res.text()
-    const doc = new DOMParser().parseFromString(text, 'application/xml')
+    const doc = parseXml(await res.text())
+    if (doc.querySelector('Error')) throw new Error(xmlErrorMessage(doc) || 'List objects failed')
 
     /** @type {FileItem[]} */
     const folders = [...doc.querySelectorAll('CommonPrefixes > Prefix')].map((el) => ({
@@ -57,7 +92,7 @@ class R2Client {
         lastModified: el.querySelector('LastModified')?.textContent ?? '',
         isFolder: false,
       }))
-      .filter((f) => f.key !== prefix)
+      .filter((f) => f.key !== prefix && f.key !== '')
 
     const isTruncated = doc.querySelector('IsTruncated')?.textContent === 'true'
     const nextToken = doc.querySelector('NextContinuationToken')?.textContent || ''
@@ -66,26 +101,44 @@ class R2Client {
   }
 
   /**
-   * 检查对象是否存在，使用 ListObjectsV2 避免 HEAD 404 污染控制台
+   * Check whether an object exists without issuing a noisy HEAD request.
    * @param {string} key
    * @returns {Promise<boolean>}
    */
   async fileExists(key) {
-    const url = new URL(/** @type {ConfigManager} */ (this.#config).getBucketUrl())
+    const url = new URL(this.#cfg().getBucketUrl())
     url.searchParams.set('list-type', '2')
     url.searchParams.set('max-keys', '1')
     url.searchParams.set('prefix', key)
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString())
-    if (!res.ok) return false
-    const text = await res.text()
-    const doc = new DOMParser().parseFromString(text, 'application/xml')
+    const res = await this.#aws().fetch(url.toString())
+    if (!res.ok) throw responseError(res)
+    const doc = parseXml(await res.text())
+    if (doc.querySelector('Error')) throw new Error(xmlErrorMessage(doc) || 'List objects failed')
     return [...doc.querySelectorAll('Contents > Key')].some((el) => el.textContent === key)
+  }
+
+  /**
+   * Check whether anything exists under a folder prefix.
+   * @param {string} prefix
+   * @returns {Promise<boolean>}
+   */
+  async prefixExists(prefix) {
+    if (!prefix) return true
+    const url = new URL(this.#cfg().getBucketUrl())
+    url.searchParams.set('list-type', '2')
+    url.searchParams.set('max-keys', '1')
+    url.searchParams.set('prefix', prefix)
+    const res = await this.#aws().fetch(url.toString())
+    if (!res.ok) throw responseError(res)
+    const doc = parseXml(await res.text())
+    if (doc.querySelector('Error')) throw new Error(xmlErrorMessage(doc) || 'List objects failed')
+    return Boolean(doc.querySelector('Contents > Key') ?? doc.querySelector('CommonPrefixes > Prefix'))
   }
 
   /** @param {string} key @param {string} contentType @param {Blob} body */
   async putObjectSigned(key, contentType, body) {
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const req = await /** @type {AwsClient} */ (this.#client).sign(url, {
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const req = await this.#aws().sign(url, {
       method: 'PUT',
       headers: { 'Content-Type': contentType },
       body,
@@ -95,26 +148,26 @@ class R2Client {
 
   /** @param {string} key @param {string} contentType */
   async createMultipartUpload(key, contentType) {
-    const url = new URL(`${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`)
+    const url = new URL(`${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`)
     url.searchParams.set('uploads', '')
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString(), {
+    const res = await this.#aws().fetch(url.toString(), {
       method: 'POST',
       headers: { 'Content-Type': contentType },
     })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) throw responseError(res)
 
-    const doc = new DOMParser().parseFromString(await res.text(), 'application/xml')
+    const doc = parseXml(await res.text())
     const uploadId = doc.querySelector('UploadId')?.textContent
-    if (!uploadId) throw new Error('R2 did not return a multipart upload ID')
+    if (!uploadId) throw new Error(xmlErrorMessage(doc) || 'R2 did not return a multipart upload ID')
     return uploadId
   }
 
   /** @param {string} key @param {string} uploadId @param {number} partNumber @param {Blob} body */
   async uploadPartSigned(key, uploadId, partNumber, body) {
-    const url = new URL(`${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`)
+    const url = new URL(`${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`)
     url.searchParams.set('partNumber', String(partNumber))
     url.searchParams.set('uploadId', uploadId)
-    const req = await /** @type {AwsClient} */ (this.#client).sign(url.toString(), {
+    const req = await this.#aws().sign(url.toString(), {
       method: 'PUT',
       body,
     })
@@ -123,28 +176,35 @@ class R2Client {
 
   /** @param {string} key @param {string} uploadId @param {{ partNumber: number; etag: string }[]} parts */
   async completeMultipartUpload(key, uploadId, parts) {
-    const url = new URL(`${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`)
+    const url = new URL(`${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`)
     url.searchParams.set('uploadId', uploadId)
     const body = `<CompleteMultipartUpload>${parts
-      .map(({ partNumber, etag }) => `<Part><PartNumber>${partNumber}</PartNumber><ETag>${etag}</ETag></Part>`)
+      .map(
+        ({ partNumber, etag }) =>
+          `<Part><PartNumber>${partNumber}</PartNumber><ETag>${etag
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')}</ETag></Part>`,
+      )
       .join('')}</CompleteMultipartUpload>`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString(), {
+    const res = await this.#aws().fetch(url.toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/xml' },
       body,
     })
     const text = await res.text()
-    if (!res.ok || new DOMParser().parseFromString(text, 'application/xml').querySelector('Error')) {
-      throw new Error(`HTTP ${res.status}`)
-    }
+    const doc = parseXml(text)
+    if (!res.ok) throw responseError(res)
+    // S3-compatible services can return HTTP 200 with an <Error> document.
+    if (doc.querySelector('Error')) throw new Error(xmlErrorMessage(doc) || 'Multipart upload completion failed')
   }
 
   /** @param {string} key @param {string} uploadId */
   async abortMultipartUpload(key, uploadId) {
-    const url = new URL(`${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`)
+    const url = new URL(`${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`)
     url.searchParams.set('uploadId', uploadId)
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString(), { method: 'DELETE' })
-    if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`)
+    const res = await this.#aws().fetch(url.toString(), { method: 'DELETE' })
+    if (!res.ok && res.status !== 404) throw responseError(res)
   }
 
   /**
@@ -152,16 +212,17 @@ class R2Client {
    * @param {string} [uploadIdMarker]
    */
   async listMultipartUploads(keyMarker = '', uploadIdMarker = '') {
-    const url = new URL(/** @type {ConfigManager} */ (this.#config).getBucketUrl())
+    const url = new URL(this.#cfg().getBucketUrl())
     url.searchParams.set('uploads', '')
     url.searchParams.set('max-uploads', '1000')
     if (keyMarker) url.searchParams.set('key-marker', keyMarker)
     if (uploadIdMarker) url.searchParams.set('upload-id-marker', uploadIdMarker)
 
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url.toString())
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const res = await this.#aws().fetch(url.toString())
+    if (!res.ok) throw responseError(res)
 
-    const doc = new DOMParser().parseFromString(await res.text(), 'application/xml')
+    const doc = parseXml(await res.text())
+    if (doc.querySelector('Error')) throw new Error(xmlErrorMessage(doc) || 'List multipart uploads failed')
     const uploads = [...doc.querySelectorAll('Upload')]
       .map((item) => ({
         key: item.querySelector('Key')?.textContent ?? '',
@@ -219,21 +280,16 @@ class R2Client {
 
   /** @param {string} key */
   async getObject(key) {
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url)
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
-    }
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const res = await this.#aws().fetch(url)
+    if (!res.ok) throw responseError(res)
     return res
   }
 
   /** @param {string} key */
   async getPresignedUrl(key) {
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const signed = await /** @type {AwsClient} */ (this.#client).sign(url, {
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const signed = await this.#aws().sign(url, {
       method: 'GET',
       aws: { signQuery: true },
     })
@@ -242,10 +298,19 @@ class R2Client {
 
   /** @param {string} key @param {string} filename */
   async getDownloadUrl(key, filename) {
-    const base = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
+    const base = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
     const url = new URL(base)
-    url.searchParams.set('response-content-disposition', `attachment; filename="${encodeURIComponent(filename)}"`)
-    const signed = await /** @type {AwsClient} */ (this.#client).sign(url.toString(), {
+    // `filename*` keeps non-ASCII names intact; the ASCII fallback keeps older
+    // clients happy and never breaks the header quoting.
+    const asciiName = filename.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || 'download'
+    const encodedName = encodeURIComponent(filename).replace(/['()*]/g, (c) => {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase()
+    })
+    url.searchParams.set(
+      'response-content-disposition',
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+    )
+    const signed = await this.#aws().sign(url.toString(), {
       method: 'GET',
       aws: { signQuery: true },
     })
@@ -254,7 +319,7 @@ class R2Client {
 
   /** @param {string} key */
   getPublicUrl(key) {
-    const cfg = /** @type {ConfigManager} */ (this.#config).get()
+    const cfg = this.#cfg().get()
     if (cfg.customDomain && cfg.bucketAccess !== 'private') {
       return `${cfg.customDomain}/${encodeS3Key(key)}`
     }
@@ -263,9 +328,9 @@ class R2Client {
 
   /** @param {string} key */
   async headObject(key) {
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url, { method: 'HEAD' })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const res = await this.#aws().fetch(url, { method: 'HEAD' })
+    if (!res.ok) throw responseError(res)
     return {
       contentType: res.headers.get('content-type'),
       contentLength: parseInt(res.headers.get('content-length') || '0', 10),
@@ -276,39 +341,35 @@ class R2Client {
 
   /** @param {string} key */
   async deleteObject(key) {
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url, { method: 'DELETE' })
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
-    }
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const res = await this.#aws().fetch(url, { method: 'DELETE' })
+    if (!res.ok) throw responseError(res)
   }
 
   /** @param {string} src @param {string} dest */
   async copyObject(src, dest) {
-    const cfg = /** @type {ConfigManager} */ (this.#config).get()
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(dest)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url, {
+    const cfg = this.#cfg().get()
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(dest)}`
+    const res = await this.#aws().fetch(url, {
       method: 'PUT',
       headers: {
         'x-amz-copy-source': `/${cfg.bucket}/${encodeS3Key(src)}`,
       },
     })
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) throw responseError(res)
+    // CopyObject can report failure inside a 200 response.
+    const text = await res.text()
+    if (/<Error[\s>]/i.test(text)) {
+      const doc = parseXml(text)
+      throw new Error(xmlErrorMessage(doc) || 'Copy object failed')
     }
   }
 
   /** @param {string} key @param {string} contentType */
   async updateContentType(key, contentType) {
-    const cfg = /** @type {ConfigManager} */ (this.#config).get()
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url, {
+    const cfg = this.#cfg().get()
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const res = await this.#aws().fetch(url, {
       method: 'PUT',
       headers: {
         'x-amz-copy-source': `/${cfg.bucket}/${encodeS3Key(key)}`,
@@ -316,29 +377,23 @@ class R2Client {
         'Content-Type': contentType,
       },
     })
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) throw responseError(res)
+    const text = await res.text()
+    if (/<Error[\s>]/i.test(text)) {
+      const doc = parseXml(text)
+      throw new Error(xmlErrorMessage(doc) || 'Update content type failed')
     }
   }
 
   /** @param {string} prefix */
   async createFolder(prefix) {
     const key = prefix.endsWith('/') ? prefix : prefix + '/'
-    const url = `${/** @type {ConfigManager} */ (this.#config).getBucketUrl()}/${encodeS3Key(key)}`
-    const res = await /** @type {AwsClient} */ (this.#client).fetch(url, {
+    const url = `${this.#cfg().getBucketUrl()}/${encodeS3Key(key)}`
+    const res = await this.#aws().fetch(url, {
       method: 'PUT',
-      headers: { 'Content-Length': '0' },
       body: '',
     })
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('HTTP_401')
-      if (res.status === 403) throw new Error('HTTP_403')
-      if (res.status === 404) throw new Error('HTTP_404')
-      throw new Error(`HTTP ${res.status}`)
-    }
+    if (!res.ok) throw responseError(res)
   }
 }
 

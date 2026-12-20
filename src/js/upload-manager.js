@@ -1,7 +1,3 @@
-import { encode as encodeJpeg } from '@jsquash/jpeg'
-import { optimise as optimisePng } from '@jsquash/oxipng'
-import { encode as encodeWebp } from '@jsquash/webp'
-import { encode as encodeAvif } from '@jsquash/avif'
 import dayjs from 'dayjs'
 import { filesize } from 'filesize'
 import {
@@ -19,7 +15,15 @@ import { ConfigManager } from './config-manager.js'
 import { FileExplorer } from './file-explorer.js'
 import { R2Client } from './r2-client.js'
 import { UIManager } from './ui-manager.js'
-import { $, applyFilenameTemplate, computeFileHash, extractFileName, getMimeType } from './utils.js'
+import {
+  $,
+  applyFilenameTemplate,
+  computeFileHash,
+  extractFileName,
+  getMimeType,
+  getErrorText,
+  runWithConcurrency,
+} from './utils.js'
 
 /** @typedef {{ accountId?: string; accessKeyId?: string; secretAccessKey?: string; bucket?: string; filenameTpl?: string; filenameTplScope?: string; customDomain?: string; compressMode?: string; compressLevel?: string; tinifyKey?: string }} AppConfig */
 
@@ -44,18 +48,18 @@ async function compressFile(file, config, onStatus) {
     const originalSize = file.size
 
     if (config.compressMode === 'local') {
-      onStatus && onStatus('压缩中...')
+      onStatus && onStatus(t('compressCompressing'))
 
       const level = config.compressLevel || 'balanced'
-
       const jpegQuality = level === 'extreme' ? 75 : 90
       const avifQuality = level === 'extreme' ? 50 : 60
-
       const ext = file.name.toLowerCase().match(/\.(jpe?g|png|webp|avif)$/i)?.[1]
       let compressedBuffer
       let outputType = file.type
 
       if (ext === 'png') {
+        // Load the WASM encoder only when it is actually needed.
+        const { optimise: optimisePng } = await import('@jsquash/oxipng')
         const oxipngLevel = level === 'extreme' ? 4 : 2
         compressedBuffer = await optimisePng(await file.arrayBuffer(), {
           level: oxipngLevel,
@@ -63,60 +67,76 @@ async function compressFile(file, config, onStatus) {
           optimiseAlpha: true,
         })
         outputType = 'image/png'
-      } else {
-        const img = new Image()
-        const canvas = document.createElement('canvas')
-        const ctx = canvas.getContext('2d')
-
-        await new Promise((resolve, reject) => {
-          img.onload = resolve
-          img.onerror = reject
-          img.src = URL.createObjectURL(file)
-        })
-
-        canvas.width = img.width
-        canvas.height = img.height
-        ctx.drawImage(img, 0, 0)
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-        URL.revokeObjectURL(img.src)
-
-        if (ext === 'jpg' || ext === 'jpeg') {
-          compressedBuffer = await encodeJpeg(imageData, { quality: jpegQuality })
-          outputType = 'image/jpeg'
-        } else if (ext === 'webp') {
-          compressedBuffer = await encodeWebp(imageData, { quality: jpegQuality })
-          outputType = 'image/webp'
-        } else if (ext === 'avif') {
-          const avifSpeed = level === 'extreme' ? 4 : 6
-          compressedBuffer = await encodeAvif(imageData, {
-            quality: avifQuality,
-            speed: avifSpeed,
+      } else if (ext) {
+        const objectUrl = URL.createObjectURL(file)
+        try {
+          const img = new Image()
+          img.decoding = 'async'
+          await new Promise((resolve, reject) => {
+            img.onload = resolve
+            img.onerror = () => reject(new Error('Failed to decode image'))
+            img.src = objectUrl
           })
-          outputType = 'image/avif'
-        } else {
-          return file
+
+          const canvas = document.createElement('canvas')
+          const ctx = canvas.getContext('2d')
+          if (!ctx) throw new Error('Canvas 2D is not available')
+          canvas.width = img.naturalWidth || img.width
+          canvas.height = img.naturalHeight || img.height
+          ctx.drawImage(img, 0, 0)
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+
+          if (ext === 'jpg' || ext === 'jpeg') {
+            const { encode: encodeJpeg } = await import('@jsquash/jpeg')
+            compressedBuffer = await encodeJpeg(imageData, { quality: jpegQuality })
+            outputType = 'image/jpeg'
+          } else if (ext === 'webp') {
+            const { encode: encodeWebp } = await import('@jsquash/webp')
+            compressedBuffer = await encodeWebp(imageData, { quality: jpegQuality })
+            outputType = 'image/webp'
+          } else if (ext === 'avif') {
+            const { encode: encodeAvif } = await import('@jsquash/avif')
+            const avifSpeed = level === 'extreme' ? 4 : 6
+            compressedBuffer = await encodeAvif(imageData, {
+              quality: avifQuality,
+              speed: avifSpeed,
+            })
+            outputType = 'image/avif'
+          }
+          // Release the canvas backing store as soon as encoding is done.
+          canvas.width = 0
+          canvas.height = 0
+        } finally {
+          URL.revokeObjectURL(objectUrl)
         }
-      }
-
-      const compressedBlob = new Blob([compressedBuffer], { type: outputType })
-
-      const savings = Math.round((1 - compressedBlob.size / originalSize) * 100)
-
-      if (savings > 0) {
-        const msg = `本地压缩: ${filesize(originalSize)} → ${filesize(compressedBlob.size)} (省 ${savings}%)`
-        onStatus && onStatus(msg)
-        return new File([compressedBlob], file.name, { type: outputType })
       } else {
-        const msg = `本地压缩: 原图更优 (${filesize(originalSize)})`
-        onStatus && onStatus(msg)
         return file
       }
+
+      if (!compressedBuffer) return file
+      const compressedBlob = new Blob([compressedBuffer], { type: outputType })
+      const savings = Math.round((1 - compressedBlob.size / originalSize) * 100)
+
+      if (compressedBlob.size < originalSize) {
+        onStatus &&
+          onStatus(
+            t('compressDone', {
+              from: filesize(originalSize),
+              to: filesize(compressedBlob.size),
+              savings,
+            }),
+          )
+        return new File([compressedBlob], file.name, { type: outputType })
+      }
+
+      onStatus && onStatus(t('compressOriginalBetter', { size: filesize(originalSize) }))
+      return file
     }
 
     if (config.compressMode === 'tinify') {
       if (!config.tinifyKey) return file
 
-      onStatus && onStatus('云端压缩中...')
+      onStatus && onStatus(t('tinifyCompressing'))
 
       const apiUrl = new URL('https://api.tinify.com/shrink')
       apiUrl.searchParams.set('proxy-host', 'api.tinify.com')
@@ -130,54 +150,38 @@ async function compressFile(file, config, onStatus) {
         body: file,
       })
 
-      if (!response.ok) throw new Error('Tinify API Error')
+      if (!response.ok) throw new Error(`Tinify API Error (HTTP ${response.status})`)
 
       const data = await response.json()
+      if (!data?.output?.url) throw new Error('Tinify API Error')
       const url = new URL(data.output.url)
       url.searchParams.set('proxy-host', 'api.tinify.com')
       url.host = 'proxy.nioi.in'
 
       const compressedRes = await fetch(url.toString())
+      if (!compressedRes.ok) throw new Error(`Tinify API Error (HTTP ${compressedRes.status})`)
       const compressedBlob = await compressedRes.blob()
+      if (!compressedBlob.size || (compressedBlob.type && !compressedBlob.type.startsWith('image/'))) {
+        throw new Error('Tinify returned an invalid image')
+      }
 
       const savings = Math.round((1 - compressedBlob.size / originalSize) * 100)
       if (savings > 0) {
-        onStatus && onStatus(`Tinify: ${filesize(originalSize)} → ${filesize(compressedBlob.size)} (省 ${savings}%)`)
+        onStatus &&
+          onStatus(t('tinifyDone', { from: filesize(originalSize), to: filesize(compressedBlob.size), savings }))
       } else {
-        onStatus && onStatus(`Tinify: 已优化 (${filesize(compressedBlob.size)})`)
+        onStatus && onStatus(t('tinifyOriginalBetter', { size: filesize(compressedBlob.size) }))
       }
 
-      return new File([compressedBlob], file.name, { type: file.type })
+      return new File([compressedBlob], file.name, {
+        type: compressedBlob.type.startsWith('image/') ? compressedBlob.type : file.type,
+      })
     }
   } catch {
-    onStatus && onStatus('压缩失败，使用原图')
+    onStatus && onStatus(t('compressFailed'))
   }
 
   return file
-}
-
-/**
- * 并发限制执行异步任务，返回 PromiseSettledResult 数组
- * @template T
- * @param {Array<() => Promise<T>>} tasks
- * @param {number} limit
- * @returns {Promise<PromiseSettledResult<T>[]>}
- */
-async function runWithConcurrency(tasks, limit) {
-  const results = /** @type {PromiseSettledResult<T>[]} */ (new Array(tasks.length))
-  let nextIndex = 0
-  const worker = async () => {
-    while (nextIndex < tasks.length) {
-      const i = nextIndex++
-      try {
-        results[i] = { status: 'fulfilled', value: await tasks[i]() }
-      } catch (e) {
-        results[i] = { status: 'rejected', reason: e }
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker))
-  return results
 }
 
 class UploadManager {
@@ -193,6 +197,9 @@ class UploadManager {
   #uploadIdSeq = 0
   /** @type {Map<string, { paused: boolean; canceled: boolean; percent: number; loaded: number; total: number; speed: number; waiters: Array<() => void>; activeXhrs: Set<XMLHttpRequest> }>} */
   #uploadControls = new Map()
+  #cancelEpoch = 0
+  /** @type {Set<Promise<void>>} */
+  #activeBatches = new Set()
 
   /** @param {R2Client} r2 @param {UIManager} ui @param {FileExplorer} explorer @param {ConfigManager} config */
   constructor(r2, ui, explorer, config) {
@@ -352,7 +359,19 @@ class UploadManager {
   }
 
   /** @param {File[]} files @param {string} [overrideKey] */
-  async uploadFiles(files, overrideKey) {
+  uploadFiles(files, overrideKey) {
+    if (!files.length) return Promise.resolve()
+    const batch = this.#runUploadBatch(files, overrideKey)
+    this.#activeBatches.add(batch)
+    batch.then(
+      () => this.#activeBatches.delete(batch),
+      () => this.#activeBatches.delete(batch),
+    )
+    return batch
+  }
+
+  /** @param {File[]} files @param {string} [overrideKey] */
+  async #runUploadBatch(files, overrideKey) {
     const panel = $('#upload-panel')
     const body = $('#upload-panel-body')
     const title = $('#upload-panel-title')
@@ -375,6 +394,9 @@ class UploadManager {
     /** @type {null | 'overwrite-all' | 'skip-all'} */
     let conflictDecision = null
     let skippedCount = 0
+    let prepFailed = 0
+    const batchKeys = new Set()
+    const epoch = this.#cancelEpoch
 
     // Uploads start as soon as their own file is prepared (filename/hash, conflict
     // check) instead of waiting for every file in the batch to finish preparing.
@@ -426,7 +448,7 @@ class UploadManager {
             } else if (error instanceof Error && error.message === MULTIPART_CLEANUP_FAILED) {
               u.updateStatus(t('multipartCleanupFailed'))
             } else {
-              const reason = error instanceof Error && error.message ? error.message : ''
+              const reason = error instanceof Error ? getErrorText(error) : ''
               u.updateStatus(reason ? `${t('uploadFailed')} (${reason})` : t('uploadFailed'))
             }
             throw error
@@ -441,82 +463,91 @@ class UploadManager {
     }
 
     for (let i = 0; i < files.length; i++) {
+      if (epoch !== this.#cancelEpoch) break
       let file = files[i]
-
-      if (file.size > MAX_UPLOAD_SIZE) {
-        this.#ui.toast(
-          t('fileTooLarge', { name: file.name, size: filesize(MAX_UPLOAD_SIZE, { standard: 'iec' }) }),
-          'error',
-        )
-        continue
-      }
-
-      const shouldApplyTpl = filenameTplScope === 'all' ? true : IMAGE_RE.test(file.name)
-      const processedName = shouldApplyTpl ? await applyFilenameTemplate(filenameTpl, file) : file.name
-
-      if (
-        !pathStrategyChosen &&
-        currentPrefix &&
-        shouldApplyTpl &&
-        (processedName.includes('/') || filenameTpl.includes('/'))
-      ) {
-        const choice = await this.#ui.chooseFilenameTemplatePath(currentPrefix, processedName, filenameTpl)
-        if (!choice) {
-          panel.hidden = true
-          // Stop uploads that already started for earlier files in this batch.
-          for (const upload of uploads) this.#cancelUpload(upload.id)
-          const settled = await Promise.allSettled(tasks)
-          // Earlier files may already have finished uploading before the cancel.
-          if (settled.some((result) => result.status === 'fulfilled')) await this.#explorer.refresh()
-          return
+      try {
+        if (file.size > MAX_UPLOAD_SIZE) {
+          this.#ui.toast(
+            t('fileTooLarge', { name: file.name, size: filesize(MAX_UPLOAD_SIZE, { standard: 'iec' }) }),
+            'error',
+          )
+          continue
         }
-        pathStrategy = choice
-        pathStrategyChosen = true
-      }
 
-      let key
-      if (useOverrideKey) {
-        key = /** @type {string} */ (overrideKey)
-      } else if (pathStrategy === 'template') {
-        key = processedName
-      } else if (pathStrategy === 'prefix-basename') {
-        key = currentPrefix + extractFileName(processedName)
-      } else {
-        key = currentPrefix + processedName
-      }
+        const shouldApplyTpl = filenameTplScope === 'all' ? true : IMAGE_RE.test(file.name)
+        const processedName = shouldApplyTpl ? await applyFilenameTemplate(filenameTpl, file) : file.name
+        if (epoch !== this.#cancelEpoch) break
 
-      // Check for existing file conflict
-      if (conflictDecision !== 'overwrite-all') {
-        const exists = await this.#r2.fileExists(key)
-        if (exists) {
-          if (conflictDecision === 'skip-all') {
-            skippedCount++
-            continue
+        if (
+          !pathStrategyChosen &&
+          currentPrefix &&
+          shouldApplyTpl &&
+          (processedName.includes('/') || filenameTpl.includes('/'))
+        ) {
+          const choice = await this.#ui.chooseFilenameTemplatePath(currentPrefix, processedName, filenameTpl)
+          if (epoch !== this.#cancelEpoch) return
+          if (!choice) {
+            panel.hidden = true
+            // Stop uploads that already started for earlier files in this batch.
+            for (const upload of uploads) this.#cancelUpload(upload.id)
+            const settled = await Promise.allSettled(tasks)
+            // Earlier files may already have finished uploading before the cancel.
+            if (settled.some((result) => result.status === 'fulfilled')) await this.#explorer.refresh()
+            return
           }
-          const choice = await this.#ui.confirmOverwrite(extractFileName(key), files.length > 1)
-          if (choice === 'skip') {
-            skippedCount++
-            continue
-          }
-          if (choice === 'skip-all') {
-            conflictDecision = 'skip-all'
-            skippedCount++
-            continue
-          }
-          if (choice === 'overwrite-all') conflictDecision = 'overwrite-all'
-          // 'overwrite': fall through to upload
+          pathStrategy = choice
+          pathStrategyChosen = true
         }
-      }
 
-      const contentType = file.type || getMimeType(file.name)
+        let key
+        if (useOverrideKey) {
+          key = /** @type {string} */ (overrideKey)
+        } else if (pathStrategy === 'template') {
+          key = processedName
+        } else if (pathStrategy === 'prefix-basename') {
+          key = currentPrefix + extractFileName(processedName)
+        } else {
+          key = currentPrefix + processedName
+        }
 
-      const id = `upload-${++this.#uploadIdSeq}`
-      const displayName = key.length > 40 ? '...' + key.slice(-37) : key
+        // Check for existing file conflict. Keys that repeat inside the same batch
+        // must also be treated as conflicts, otherwise the later upload silently
+        // overwrites the earlier one.
+        const duplicateInBatch = batchKeys.has(key)
+        batchKeys.add(key)
+        if (conflictDecision !== 'overwrite-all') {
+          const exists = duplicateInBatch || (await this.#r2.fileExists(key))
+          if (epoch !== this.#cancelEpoch) break
+          if (exists) {
+            if (conflictDecision === 'skip-all') {
+              skippedCount++
+              continue
+            }
+            const choice = await this.#ui.confirmOverwrite(extractFileName(key), files.length > 1)
+            if (epoch !== this.#cancelEpoch) break
+            if (choice === 'skip') {
+              skippedCount++
+              continue
+            }
+            if (choice === 'skip-all') {
+              conflictDecision = 'skip-all'
+              skippedCount++
+              continue
+            }
+            if (choice === 'overwrite-all') conflictDecision = 'overwrite-all'
+            // 'overwrite': fall through to upload
+          }
+        }
 
-      const item = document.createElement('div')
-      item.className = 'upload-item'
-      item.id = id
-      item.innerHTML = `
+        const contentType = file.type || getMimeType(file.name)
+
+        const id = `upload-${++this.#uploadIdSeq}`
+        const displayName = key.length > 40 ? '...' + key.slice(-37) : key
+
+        const item = document.createElement('div')
+        item.className = 'upload-item'
+        item.id = id
+        item.innerHTML = `
         <div class="upload-item-header">
           <div class="upload-item-name"></div>
           <div class="upload-item-meta">
@@ -529,26 +560,31 @@ class UploadManager {
           <div class="upload-progress-bar" id="${id}-bar"></div>
         </div>
       `
-      const nameEl = /** @type {HTMLElement} */ (item.querySelector('.upload-item-name'))
-      nameEl.textContent = displayName
-      nameEl.setAttribute('title', displayName)
-      body.appendChild(item)
-      this.#setupUploadControl(id)
-      $(`#${id}-pause`).addEventListener('click', () => this.#toggleMultipartPause(id))
-      const cancelButton = $(`#${id}-cancel`)
-      cancelButton.textContent = t('cancelUpload')
-      cancelButton.addEventListener('click', () => this.#cancelUpload(id))
+        const nameEl = /** @type {HTMLElement} */ (item.querySelector('.upload-item-name'))
+        nameEl.textContent = displayName
+        nameEl.setAttribute('title', displayName)
+        body.appendChild(item)
+        this.#setupUploadControl(id)
+        $(`#${id}-pause`).addEventListener('click', () => this.#toggleMultipartPause(id))
+        const cancelButton = $(`#${id}-cancel`)
+        cancelButton.textContent = t('cancelUpload')
+        cancelButton.addEventListener('click', () => this.#cancelUpload(id))
 
-      const updateStatus = /** @param {string} msg */ (msg) => {
-        const statusEl = $(`#${id}-status`)
-        if (statusEl) statusEl.textContent = msg
+        const updateStatus = /** @param {string} msg */ (msg) => {
+          const statusEl = $(`#${id}-status`)
+          if (statusEl) statusEl.textContent = msg
+        }
+        updateStatus(t('uploadWaiting'))
+
+        const upload = { id, key, file, contentType, updateStatus }
+        uploads.push(upload)
+        startUpload(upload)
+        updateProgressTitle()
+      } catch (/** @type {any} */ err) {
+        prepFailed++
+        this.#ui.toast(getErrorText(err), 'error')
+        if (err?.message === 'HTTP_401' || err?.message === 'HTTP_403') break
       }
-      updateStatus(t('uploadWaiting'))
-
-      const upload = { id, key, file, contentType, updateStatus }
-      uploads.push(upload)
-      startUpload(upload)
-      updateProgressTitle()
     }
 
     // All files were skipped
@@ -569,7 +605,7 @@ class UploadManager {
     const canceled = results.filter(
       (r) => r.status === 'rejected' && r.reason instanceof Error && r.reason.message === UPLOAD_CANCELED,
     ).length
-    const fail = results.length - success - canceled
+    const fail = results.length - success - canceled + prepFailed
 
     if (fail > 0) {
       this.#ui.toast(t('uploadPartialFail', { success, fail }), 'error')
@@ -581,7 +617,7 @@ class UploadManager {
       this.#ui.toast(t('uploadSkipped', { count: skippedCount }), 'info')
     }
 
-    await this.#explorer.refresh()
+    if (success > 0) await this.#explorer.refresh()
   }
 
   /** @param {string} id @param {string} key @param {File} file @param {string} contentType */
@@ -797,11 +833,7 @@ class UploadManager {
       control.total = total
       control.speed = speed
     }
-    const uploadState = control?.paused
-      ? control.activeXhrs.size > 0
-        ? 'pausing'
-        : 'paused'
-      : 'uploading'
+    const uploadState = control?.paused ? (control.activeXhrs.size > 0 ? 'pausing' : 'paused') : 'uploading'
     const stateClasses = ['uploading', 'pausing', 'paused']
     const bar = $(`#${id}-bar`)
     if (bar) {
@@ -884,8 +916,11 @@ class UploadManager {
     if (status) status.textContent = t('uploadCanceling')
   }
 
-  cancelAllUploads() {
-    for (const id of this.#uploadControls.keys()) this.#cancelUpload(id)
+  /** Cancel every active upload and wait until their cleanup has finished. */
+  async cancelAllUploads() {
+    this.#cancelEpoch++
+    for (const id of [...this.#uploadControls.keys()]) this.#cancelUpload(id)
+    await Promise.allSettled([...this.#activeBatches])
   }
 
   /** @param {string} id */

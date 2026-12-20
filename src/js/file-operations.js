@@ -3,7 +3,18 @@ import { t } from './i18n.js'
 import { FileExplorer } from './file-explorer.js'
 import { R2Client } from './r2-client.js'
 import { UIManager } from './ui-manager.js'
-import { getErrorMessage, extractFileName } from './utils.js'
+import {
+  getErrorText,
+  extractFileName,
+  getBaseName,
+  getExtension,
+  escapeHtml,
+  triggerDownload,
+  runWithConcurrency,
+} from './utils.js'
+
+const PATH_ILLEGAL_CHARS = /[\\:*?"<>|\x00-\x1F]/g
+const NAME_ILLEGAL_CHARS = /[/\\:*?"<>|\x00-\x1F]/g
 
 class FileOperations {
   /** @type {R2Client} */
@@ -20,7 +31,10 @@ class FileOperations {
    * @returns {string}
    */
   static #toFolderPrefix(v) {
-    const norm = v.replace(/^\/+/, '')
+    const norm = v
+      .trim()
+      .replace(/^\/+/, '')
+      .replace(/\/{2,}/g, '/')
     return norm === '' ? '' : norm.endsWith('/') ? norm : norm + '/'
   }
 
@@ -36,12 +50,41 @@ class FileOperations {
    * @param {{ update: (message: string, type: 'info' | 'success' | 'error') => void }} [notice]
    */
   #notifyError(err, notice) {
-    const error = /** @type {any} */ (err)
-    const errorKey = getErrorMessage(error)
-    const message =
-      errorKey === 'networkError' ? t('networkError', { msg: error.message }) : t(/** @type {any} */ (errorKey))
+    const message = getErrorText(err)
     if (notice) notice.update(message, 'error')
     else this.#ui.toast(message, 'error')
+  }
+
+  /**
+   * @param {string} key @param {boolean} isFolder @param {string} dest
+   * @param {string} actionKey
+   */
+  #validateDestination(key, isFolder, dest, actionKey) {
+    if (dest === key) return t(actionKey === 'copy' ? 'copySamePath' : 'moveSamePath')
+    if (isFolder && dest.startsWith(key)) {
+      return t(actionKey === 'copy' ? 'copyIntoItself' : 'moveIntoItself')
+    }
+    return null
+  }
+
+  /**
+   * @param {string} name @param {boolean} isFolder
+   * @returns {string}
+   */
+  #suggestCopyName(name, isFolder) {
+    if (isFolder) return `${name}-copy`
+    const ext = getExtension(name)
+    if (!ext) return `${name}-copy`
+    const base = getBaseName(name)
+    return `${base}-copy.${ext}`
+  }
+
+  /**
+   * @param {string} name @returns {Promise<boolean>} true when it is fine to proceed
+   */
+  async #confirmReplace(name) {
+    const choice = await this.#ui.confirmOverwrite(name, false)
+    return choice === 'overwrite' || choice === 'overwrite-all'
   }
 
   /** @param {string} key @param {boolean} isFolder */
@@ -49,18 +92,27 @@ class FileOperations {
     const oldName = extractFileName(key)
     const newName = await this.#ui.prompt(t('renameTitle'), t('renameLabel'), oldName, {
       validate: (v) => {
-        const illegal = v.match(/[/\\:*?"<>|\x00-\x1F]/g)
+        const trimmed = v.trim()
+        if (!trimmed || trimmed === '.' || trimmed === '..') return t('renameInvalidChars', { chars: '/ \\' })
+        const illegal = trimmed.match(NAME_ILLEGAL_CHARS)
         if (illegal) return t('renameInvalidChars', { chars: [...new Set(illegal)].join('  ') })
         return null
       },
     })
     if (!newName || newName === oldName) return
 
+    const prefix = key.slice(0, key.length - oldName.length)
+    const dest = prefix + newName + (isFolder ? '/' : '')
+
     const pending = this.#ui.toast(t('renaming', { name: oldName, destName: newName }), 'info', { duration: 0 })
     try {
-      const prefix = key.substring(0, key.lastIndexOf(oldName))
+      const exists = isFolder ? await this.#r2.prefixExists(dest) : await this.#r2.fileExists(dest)
+      if (exists && !(await this.#confirmReplace(newName))) {
+        pending.dismiss()
+        return
+      }
+
       if (isFolder) {
-        const dest = prefix + newName + '/'
         await this.#recursiveOperation(
           key,
           async (/** @type {string} */ srcKey) => {
@@ -70,7 +122,6 @@ class FileOperations {
           true,
         )
       } else {
-        const dest = prefix + newName
         await this.#r2.copyObject(key, dest)
         await this.#r2.deleteObject(key)
       }
@@ -87,37 +138,54 @@ class FileOperations {
     const name = extractFileName(key)
     const currentPrefix = this.#explorer.currentPrefix
 
-    const dest = await this.#ui.prompt(t('copyTitle'), t('copyLabel'), currentPrefix + name + (isFolder ? '/' : ''), {
-      hint: isFolder ? t('copyFolderHint') : undefined,
-      validate: (v) => {
-        const illegal = v.match(/[\\:*?"<>|\x00-\x1F]/g)
-        if (illegal) return t('pathInvalidChars', { chars: [...new Set(illegal)].join('  ') })
-        if (v === key) return t('copySamePath')
-        return null
-      },
-    })
-    if (!dest) return
+    /** @param {string} v */
+    const normalize = (v) => {
+      const clean = v.trim().replace(/^\/+/, '')
+      return isFolder && clean && !clean.endsWith('/') ? clean + '/' : clean
+    }
 
-    const pending = this.#ui.toast(t('copying', { name, destName: dest }), 'info', { duration: 0 })
+    const dest = await this.#ui.prompt(
+      t('copyTitle'),
+      t('copyLabel'),
+      currentPrefix + this.#suggestCopyName(name, isFolder) + (isFolder ? '/' : ''),
+      {
+        hint: isFolder ? t('copyFolderHint') : undefined,
+        validate: (v) => {
+          const illegal = v.match(PATH_ILLEGAL_CHARS)
+          if (illegal) return t('pathInvalidChars', { chars: [...new Set(illegal)].join('  ') })
+          return this.#validateDestination(key, isFolder, normalize(v), 'copy')
+        },
+      },
+    )
+    if (!dest) return
+    const destKey = normalize(dest)
+
+    const pending = this.#ui.toast(t('copying', { name, destName: destKey }), 'info', { duration: 0 })
     try {
+      const exists = isFolder ? await this.#r2.prefixExists(destKey) : await this.#r2.fileExists(destKey)
+      if (exists && !(await this.#confirmReplace(extractFileName(destKey)))) {
+        pending.dismiss()
+        return
+      }
+
       if (isFolder) {
         await this.#recursiveOperation(
           key,
           async (/** @type {string} */ srcKey) => {
             const relative = srcKey.substring(key.length)
-            const destKey = (dest.endsWith('/') ? dest : dest + '/') + relative
-            await this.#r2.copyObject(srcKey, destKey)
+            const destKeyName = destKey + relative
+            await this.#r2.copyObject(srcKey, destKeyName)
           },
           false,
         )
       } else {
-        await this.#r2.copyObject(key, dest)
+        await this.#r2.copyObject(key, destKey)
       }
-      pending.update(t('copySuccess', { name: dest }), 'success')
-      const destPrefix = dest.substring(0, dest.lastIndexOf('/') + 1)
+      pending.update(t('copySuccess', { name: destKey }), 'success')
+      const destPrefix = destKey.substring(0, destKey.lastIndexOf('/') + 1)
       if (isFolder) this.#explorer.invalidateCache()
       else this.#explorer.invalidateCache(destPrefix)
-      if (destPrefix.startsWith(this.#explorer.currentPrefix)) await this.#explorer.refresh()
+      if (destPrefix === currentPrefix || destPrefix.startsWith(currentPrefix)) await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
       this.#notifyError(err, pending)
     }
@@ -133,17 +201,27 @@ class FileOperations {
 
     const destFolder = await this.#ui.prompt(t('moveTitle'), t('moveLabel'), currentPrefix, {
       preview: (v) => '→ ' + resolveDest(v),
-      validate: (v) => (resolveDest(v) === key ? t('moveSamePath') : null),
+      validate: (v) => {
+        const dest = resolveDest(v)
+        if (dest === key) return t('moveSamePath')
+        if (isFolder && dest.startsWith(key)) return t('moveIntoItself')
+        return null
+      },
     })
 
     if (destFolder === null) return
 
     const dest = resolveDest(destFolder)
-
     if (dest === key) return
 
     const pending = this.#ui.toast(t('moving', { name, destName: dest }), 'info', { duration: 0 })
     try {
+      const exists = isFolder ? await this.#r2.prefixExists(dest) : await this.#r2.fileExists(dest)
+      if (exists && !(await this.#confirmReplace(extractFileName(dest)))) {
+        pending.dismiss()
+        return
+      }
+
       if (isFolder) {
         await this.#recursiveOperation(
           key,
@@ -158,8 +236,7 @@ class FileOperations {
         await this.#r2.deleteObject(key)
       }
       pending.update(t('moveSuccess', { name: dest }), 'success')
-      if (isFolder) this.#explorer.invalidateCache()
-      else this.#explorer.invalidateCache(dest.substring(0, dest.lastIndexOf('/') + 1))
+      this.#explorer.invalidateCache()
       await this.#explorer.refresh()
     } catch (/** @type {any} */ err) {
       this.#notifyError(err, pending)
@@ -199,6 +276,25 @@ class FileOperations {
   }
 
   /**
+   * Confirm overwriting destinations for a batch operation.
+   * @param {import('./file-explorer.js').SelectionItem[]} items
+   * @param {string} folder
+   * @returns {Promise<boolean>}
+   */
+  async #confirmBatchOverwrite(items, folder) {
+    let conflicts = 0
+    for (const item of items) {
+      const name = extractFileName(item.key)
+      const dest = folder + name + (item.isFolder ? '/' : '')
+      if (dest === item.key) continue
+      const exists = item.isFolder ? await this.#r2.prefixExists(dest) : await this.#r2.fileExists(dest)
+      if (exists) conflicts++
+    }
+    if (conflicts === 0) return true
+    return this.#ui.confirm(t('overwriteTitle'), t('batchOverwriteConfirmMsg', { count: conflicts }))
+  }
+
+  /**
    * @param {import('./file-explorer.js').SelectionItem[]} items
    *
    * @returns {Promise<boolean>} 用户取消返回 false，实际执行返回 true
@@ -212,8 +308,8 @@ class FileOperations {
     let success = 0
     let fail = 0
 
-    for (const item of items) {
-      try {
+    const results = await runWithConcurrency(
+      items.map((item) => async () => {
         if (item.isFolder) {
           await this.#recursiveOperation(item.key, async (k) => this.#r2.deleteObject(k), false)
           try {
@@ -222,138 +318,114 @@ class FileOperations {
         } else {
           await this.#r2.deleteObject(item.key)
         }
-        success++
-      } catch {
-        fail++
-      }
-    }
+      }),
+      3,
+    )
+    success = results.filter((result) => result.status === 'fulfilled').length
+    fail = results.length - success
 
     pending.update(
       fail === 0 ? t('batchDeleteSuccess', { count: success }) : t('batchDeletePartial', { success, fail }),
       fail === 0 ? 'success' : 'error',
     )
-    this.#explorer.invalidateCache(this.#explorer.currentPrefix)
+    this.#explorer.invalidateCache()
     await this.#explorer.refresh()
     return true
   }
 
   /**
    * @param {import('./file-explorer.js').SelectionItem[]} items
+   * @param {'move'|'copy'} mode
    * @returns {Promise<boolean>} 用户取消返回 false，实际执行返回 true
+   */
+  async #transferMany(items, mode) {
+    const isMove = mode === 'move'
+    const count = items.length
+    const currentPrefix = this.#explorer.currentPrefix
+
+    const destFolder = await this.#ui.prompt(
+      t(isMove ? 'batchMoveTitle' : 'batchCopyTitle'),
+      t(isMove ? 'batchMoveLabel' : 'batchCopyLabel'),
+      currentPrefix,
+      {
+        validate: (v) => {
+          const illegal = v.match(PATH_ILLEGAL_CHARS)
+          if (illegal) return t('pathInvalidChars', { chars: [...new Set(illegal)].join('  ') })
+          const folder = FileOperations.#toFolderPrefix(v)
+          const allSame = items.every((item) => {
+            const name = extractFileName(item.key)
+            return folder + name + (item.isFolder ? '/' : '') === item.key
+          })
+          if (allSame) return t(isMove ? 'batchMoveSamePath' : 'batchCopySamePath')
+          if (items.some((item) => item.isFolder && folder.startsWith(item.key))) {
+            return t(isMove ? 'moveIntoItself' : 'copyIntoItself')
+          }
+          return null
+        },
+      },
+    )
+    if (destFolder === null) return false
+
+    const folder = FileOperations.#toFolderPrefix(destFolder)
+    try {
+      if (!(await this.#confirmBatchOverwrite(items, folder))) return false
+    } catch (/** @type {any} */ err) {
+      this.#notifyError(err)
+      return false
+    }
+
+    const pending = this.#ui.toast(t(isMove ? 'batchMoving' : 'batchCopying', { count }), 'info', { duration: 0 })
+
+    const results = await runWithConcurrency(
+      items.map((item) => async () => {
+        const name = extractFileName(item.key)
+        const dest = folder + name + (item.isFolder ? '/' : '')
+        if (dest === item.key) return false
+        if (item.isFolder) {
+          await this.#recursiveOperation(
+            item.key,
+            async (/** @type {string} */ srcKey) => {
+              await this.#r2.copyObject(srcKey, dest + srcKey.substring(item.key.length))
+            },
+            isMove,
+          )
+        } else {
+          await this.#r2.copyObject(item.key, dest)
+          if (isMove) await this.#r2.deleteObject(item.key)
+        }
+        return true
+      }),
+      3,
+    )
+
+    const success = results.filter((result) => result.status === 'fulfilled' && result.value === true).length
+    const fail = results.length - success
+
+    const successKey = isMove ? 'batchMoveSuccess' : 'batchCopySuccess'
+    const partialKey = isMove ? 'batchMovePartial' : 'batchCopyPartial'
+    pending.update(
+      fail === 0 ? t(successKey, { count: success, dest: folder || '/' }) : t(partialKey, { success, fail }),
+      fail === 0 ? 'success' : 'error',
+    )
+    this.#explorer.invalidateCache()
+    await this.#explorer.refresh()
+    return true
+  }
+
+  /**
+   * @param {import('./file-explorer.js').SelectionItem[]} items
+   * @returns {Promise<boolean>}
    */
   async moveMany(items) {
-    const count = items.length
-    const currentPrefix = this.#explorer.currentPrefix
-
-    const destFolder = await this.#ui.prompt(t('batchMoveTitle'), t('batchMoveLabel'), currentPrefix, {
-      validate: (v) => {
-        const folder = FileOperations.#toFolderPrefix(v)
-        const allSame = items.every((item) => {
-          const name = extractFileName(item.key)
-          return folder + name + (item.isFolder ? '/' : '') === item.key
-        })
-        return allSame ? t('batchMoveSamePath') : null
-      },
-    })
-    if (destFolder === null) return false
-
-    const folder = FileOperations.#toFolderPrefix(destFolder)
-    const pending = this.#ui.toast(t('batchMoving', { count }), 'info', { duration: 0 })
-    let success = 0
-    let fail = 0
-
-    for (const item of items) {
-      const name = extractFileName(item.key)
-      const dest = folder + name + (item.isFolder ? '/' : '')
-      if (dest === item.key) continue
-
-      try {
-        if (item.isFolder) {
-          await this.#recursiveOperation(
-            item.key,
-            async (/** @type {string} */ srcKey) => {
-              await this.#r2.copyObject(srcKey, dest + srcKey.substring(item.key.length))
-            },
-            true,
-          )
-        } else {
-          await this.#r2.copyObject(item.key, dest)
-          await this.#r2.deleteObject(item.key)
-        }
-        success++
-      } catch {
-        fail++
-      }
-    }
-
-    pending.update(
-      fail === 0
-        ? t('batchMoveSuccess', { count: success, dest: folder || '/' })
-        : t('batchMovePartial', { success, fail }),
-      fail === 0 ? 'success' : 'error',
-    )
-    this.#explorer.invalidateCache()
-    await this.#explorer.refresh()
-    return true
+    return this.#transferMany(items, 'move')
   }
 
   /**
    * @param {import('./file-explorer.js').SelectionItem[]} items
-   * @returns {Promise<boolean>} 用户取消返回 false，实际执行返回 true
+   * @returns {Promise<boolean>}
    */
   async copyMany(items) {
-    const count = items.length
-    const currentPrefix = this.#explorer.currentPrefix
-
-    const destFolder = await this.#ui.prompt(t('batchCopyTitle'), t('batchCopyLabel'), currentPrefix, {
-      validate: (v) => {
-        const folder = FileOperations.#toFolderPrefix(v)
-        const allSame = items.every((item) => {
-          const name = extractFileName(item.key)
-          return folder + name + (item.isFolder ? '/' : '') === item.key
-        })
-        return allSame ? t('batchCopySamePath') : null
-      },
-    })
-    if (destFolder === null) return false
-
-    const folder = FileOperations.#toFolderPrefix(destFolder)
-    const pending = this.#ui.toast(t('batchCopying', { count }), 'info', { duration: 0 })
-    let success = 0
-    let fail = 0
-
-    for (const item of items) {
-      const name = extractFileName(item.key)
-      const dest = folder + name + (item.isFolder ? '/' : '')
-      if (dest === item.key) continue
-
-      try {
-        if (item.isFolder) {
-          await this.#recursiveOperation(
-            item.key,
-            async (/** @type {string} */ srcKey) => {
-              await this.#r2.copyObject(srcKey, dest + srcKey.substring(item.key.length))
-            },
-            false,
-          )
-        } else {
-          await this.#r2.copyObject(item.key, dest)
-        }
-        success++
-      } catch {
-        fail++
-      }
-    }
-
-    pending.update(
-      fail === 0
-        ? t('batchCopySuccess', { count: success, dest: folder || '/' })
-        : t('batchCopyPartial', { success, fail }),
-      fail === 0 ? 'success' : 'error',
-    )
-    this.#explorer.invalidateCache()
-    await this.#explorer.refresh()
-    return true
+    return this.#transferMany(items, 'copy')
   }
 
   /** @param {string} key */
@@ -367,7 +439,10 @@ class FileOperations {
 
     const newType = await this.#ui.prompt(t('editContentTypeTitle'), t('editContentTypeLabel'), currentType, {
       validate: (v) => {
-        if (v.trim() && !v.includes('/')) return t('editContentTypeInvalid')
+        const trimmed = v.trim()
+        if (!trimmed || !/^[\w!#$&^_.+-]+\/[\w!#$&^_.+-]+(?:\s*;.*)?$/i.test(trimmed)) {
+          return t('editContentTypeInvalid')
+        }
         return null
       },
     })
@@ -386,18 +461,9 @@ class FileOperations {
   async download(key) {
     try {
       const url = await this.#r2.getDownloadUrl(key, extractFileName(key))
-      const a = document.createElement('a')
-      a.href = url
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
+      triggerDownload(url)
     } catch (/** @type {any} */ err) {
-      const errorKey = getErrorMessage(err)
-      if (errorKey === 'networkError') {
-        this.#ui.toast(t('networkError', { msg: err.message }), 'error')
-      } else {
-        this.#ui.toast(t(/** @type {any} */ (errorKey)), 'error')
-      }
+      this.#notifyError(err)
     }
   }
 
@@ -411,41 +477,76 @@ class FileOperations {
     if (format === 'path') {
       try {
         await navigator.clipboard.writeText(key)
-        this.#ui.toast(t('linkCopied'), 'success')
+        this.#ui.toast(t('pathCopied'), 'success')
       } catch {
         await this.#ui.prompt(t('copyLink'), '', key)
       }
       return
     }
 
-    let url
-    if (format === 'presigned') {
-      url = await this.#r2.getPresignedUrl(key)
-    } else {
-      url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
-    }
-
-    let text
-    switch (format) {
-      case 'markdown':
-        text = isImage ? `![${name}](${url})` : `[${name}](${url})`
-        break
-      case 'html':
-        if (isImage) text = `<img src="${url}" alt="${name}">`
-        else if (isVideo) text = `<video src="${url}" controls></video>`
-        else if (isAudio) text = `<audio src="${url}" controls></audio>`
-        else text = `<a href="${url}">${name}</a>`
-        break
-      default:
-        text = url
-        break
-    }
-
     try {
-      await navigator.clipboard.writeText(text)
-      this.#ui.toast(t('linkCopied'), 'success')
-    } catch {
-      await this.#ui.prompt(t('copyLink'), '', text)
+      const url =
+        format === 'presigned'
+          ? await this.#r2.getPresignedUrl(key)
+          : (this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key)))
+
+      const safeName = escapeHtml(name)
+      const mdName = name.replace(/[\\[\]]/g, '\\$&')
+      let text
+      switch (format) {
+        case 'markdown':
+          text = isImage ? `![${mdName}](${url})` : `[${mdName}](${url})`
+          break
+        case 'html':
+          if (isImage) text = `<img src="${escapeHtml(url)}" alt="${safeName}">`
+          else if (isVideo) text = `<video src="${escapeHtml(url)}" controls></video>`
+          else if (isAudio) text = `<audio src="${escapeHtml(url)}" controls></audio>`
+          else text = `<a href="${escapeHtml(url)}">${safeName}</a>`
+          break
+        default:
+          text = url
+          break
+      }
+
+      try {
+        await navigator.clipboard.writeText(text)
+        this.#ui.toast(t('linkCopied'), 'success')
+      } catch {
+        await this.#ui.prompt(t('copyLink'), '', text)
+      }
+    } catch (/** @type {any} */ err) {
+      this.#notifyError(err)
+    }
+  }
+
+  /**
+   * Convert any browser-decodable image blob to PNG for the clipboard.
+   * @param {Blob} blob
+   * @returns {Promise<Blob>}
+   */
+  async #toPngBlob(blob) {
+    if (blob.type === 'image/png') return blob
+    const objectUrl = URL.createObjectURL(blob)
+    try {
+      const img = new Image()
+      await new Promise((resolve, reject) => {
+        img.onload = resolve
+        img.onerror = () => reject(new Error('Failed to decode image'))
+        img.src = objectUrl
+      })
+      const canvas = document.createElement('canvas')
+      canvas.width = img.naturalWidth
+      canvas.height = img.naturalHeight
+      const context = canvas.getContext('2d')
+      if (!context || !canvas.width || !canvas.height) throw new Error('Image is not ready')
+      context.drawImage(img, 0, 0)
+      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+      canvas.width = 0
+      canvas.height = 0
+      if (!png) throw new Error('Failed to convert image')
+      return png
+    } finally {
+      URL.revokeObjectURL(objectUrl)
     }
   }
 
@@ -462,8 +563,12 @@ class FileOperations {
     try {
       const url = this.#r2.getPublicUrl(key) ?? (await this.#r2.getPresignedUrl(key))
       const res = await fetch(url)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const blob = await res.blob()
-      const item = new ClipboardItem({ [blob.type || 'image/png']: blob })
+      if (blob.type && !blob.type.startsWith('image/')) throw new Error('Not an image')
+      // Chromium's clipboard only accepts image/png, so normalize JPEG/WebP/etc.
+      const pngBlob = await this.#toPngBlob(blob)
+      const item = new ClipboardItem({ 'image/png': pngBlob })
       await navigator.clipboard.write([item])
       this.#ui.toast(t('copyImageSuccess'), 'success')
     } catch {
@@ -481,43 +586,66 @@ class FileOperations {
     await this.#ui.showFileQrDialog(url, extractFileName(key))
   }
 
-  /** @param {string} prefix @param {(key: string) => Promise<void>} operation @param {boolean} deleteSource */
+  /**
+   * @param {string} prefix @param {(key: string) => Promise<void>} operation @param {boolean} deleteSource
+   */
   async #recursiveOperation(prefix, operation, deleteSource) {
     const allKeys = await this.#collectAllKeys(prefix)
 
-    for (let i = 0; i < allKeys.length; i += 5) {
-      const batch = allKeys.slice(i, i + 5)
-      await Promise.all(batch.map((k) => operation(k)))
-    }
+    const results = await runWithConcurrency(
+      allKeys.map((key) => () => operation(key)),
+      6,
+    )
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed?.status === 'rejected') throw failed.reason
 
     if (deleteSource) {
-      for (let i = 0; i < allKeys.length; i += 5) {
-        const batch = allKeys.slice(i, i + 5)
-        await Promise.all(batch.map((k) => this.#r2.deleteObject(k)))
-      }
+      const deletions = await runWithConcurrency(
+        allKeys.map((key) => () => this.#r2.deleteObject(key)),
+        6,
+      )
+      const deleteFailed = deletions.find((result) => result.status === 'rejected')
+      if (deleteFailed?.status === 'rejected') throw deleteFailed.reason
       try {
         await this.#r2.deleteObject(prefix)
       } catch {}
     }
   }
 
-  /** @param {string} prefix @returns {Promise<string[]>} */
+  /**
+   * Recursively list all object keys below a prefix using breadth-first,
+   * bounded-concurrency pagination (much faster than fully sequential recursion).
+   * @param {string} prefix @returns {Promise<string[]>}
+   */
   async #collectAllKeys(prefix) {
     /** @type {string[]} */
-    let allKeys = []
-    let token = ''
-    do {
-      const result = await this.#r2.listObjects(prefix, token)
-      for (const file of result.files) {
-        allKeys.push(file.key)
+    const allKeys = []
+    /** @type {string[]} */
+    const queue = [prefix]
+
+    while (queue.length > 0) {
+      const batch = queue.splice(0, 4)
+      const listings = await Promise.all(
+        batch.map(async (folderPrefix) => {
+          /** @type {string[]} */
+          const files = []
+          /** @type {string[]} */
+          const folders = []
+          let token = ''
+          do {
+            const result = await this.#r2.listObjects(folderPrefix, token)
+            for (const file of result.files) files.push(file.key)
+            for (const folder of result.folders) folders.push(folder.key)
+            token = result.isTruncated ? result.nextToken : ''
+          } while (token)
+          return { files, folders }
+        }),
+      )
+      for (const { files, folders } of listings) {
+        allKeys.push(...files, ...folders)
+        queue.push(...folders)
       }
-      for (const folder of result.folders) {
-        allKeys.push(folder.key)
-        const subKeys = await this.#collectAllKeys(folder.key)
-        allKeys.push(...subKeys)
-      }
-      token = result.isTruncated ? result.nextToken : ''
-    } while (token)
+    }
     return allKeys
   }
 }
